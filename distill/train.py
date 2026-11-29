@@ -6,7 +6,9 @@
 Runs in `.venv-train` (torch +xpu, transformers, trl, torch-optimi), NOT the server's
 `.venv`: training wants a different torch build, and the server must keep its own. It
 reads only `data/distill/<name>/{train,val}.jsonl` and imports nothing from `server/`,
-so it also runs on a rented box with just this file and the data.
+so it also runs on a rented box with just this file and the data. There, pass `--data`
+explicitly; run from the repo, the default follows `distill.spec.SPEC_VERSION` so a spec
+bump does not silently retrain the previous set.
 
 Why each non-default choice
 ---------------------------
@@ -87,7 +89,9 @@ class _Progress(TrainerCallback):
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--data", default="v2", help="dataset folder under data/distill/")
+    ap.add_argument("--data", default=None,
+                    help="dataset folder under data/distill/ (default: the current "
+                         "distill.spec.SPEC_VERSION; required when run without the repo)")
     ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--out", default=None, help="default: models/student/<model>-<data>")
     ap.add_argument("--epochs", type=float, default=2)
@@ -112,6 +116,17 @@ def main() -> None:
     ap.add_argument("--check-mask", action="store_true",
                     help="print the loss-carrying text of one row and exit")
     args = ap.parse_args()
+    if args.data is None:
+        # Imported lazily so a rented box can still run the single file with an
+        # explicit --data; failing here is better than guessing an old version.
+        try:
+            from distill.spec import SPEC_VERSION
+        except ImportError as exc:
+            raise SystemExit(
+                "train: --data is required (could not import distill.spec for the "
+                f"current spec version: {exc})"
+            )
+        args.data = SPEC_VERSION
 
     data_dir = ROOT / "data" / "distill" / args.data
     out = Path(args.out) if args.out else ROOT / "models" / "student" / \

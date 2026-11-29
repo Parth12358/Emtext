@@ -10,6 +10,10 @@ uvicorn[standard]
 faster-whisper
 numpy
 httpx
+# Dashboard CPU/RAM tiles (server/metrics.py). Optional at runtime -- the module
+# degrades to "psutil not installed" -- but it is a direct import, so it belongs
+# in this list rather than depending on a transitive pull.
+psutil
 
 # --- speech emotion recognition (server/ser.py) ---
 # CPU-only torch is enough and is what we want: the GPU stays reserved for the

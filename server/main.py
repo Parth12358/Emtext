@@ -848,6 +848,10 @@ async def stream(ws: WebSocket) -> None:
         nonlocal live_busy, live_seq, live_mark_ms, force_split
         if not (config.LIVE_SPLIT and config.SENTENCE_SPLIT) or live_busy:
             return
+        if len(live_tasks) >= config.MAX_INFLIGHT_LIVE:
+            # Let the existing ASR/emit tasks drain. The mark is not advanced, so
+            # this falls due again on the next frame, or at close.
+            return
         if segmenter.utterance_seq != live_seq:
             live_seq, live_mark_ms = segmenter.utterance_seq, 0
         grown = segmenter.buffered_ms - live_mark_ms

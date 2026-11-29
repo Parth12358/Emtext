@@ -522,6 +522,12 @@ MAX_INFLIGHT_UTTERANCES: int = _env_int("MAX_INFLIGHT_UTTERANCES", 3)
 # otherwise make on_closed drop reads meant for the live conversation. Over this
 # limit the save is refused (`saved` ok:false) rather than queued.
 MAX_INFLIGHT_SAVES: int = _env_int("MAX_INFLIGHT_SAVES", 2)
+# Live-split ASR/emit tasks in flight per connection. They deliberately do not
+# count against MAX_INFLIGHT_UTTERANCES (a live piece must never drop a closing
+# utterance), but continuous speech can spawn one every LIVE_SPLIT_EVERY_S.
+# Past this many, the next live look waits for one to finish; the buffer is then
+# handled at the next cadence or when the utterance closes.
+MAX_INFLIGHT_LIVE: int = _env_int("MAX_INFLIGHT_LIVE", 3)
 
 # Close a connection that has sent no audio for this long. The keepalive pings
 # were holding idle sockets open indefinitely, which is exactly what an attacker

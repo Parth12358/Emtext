@@ -132,15 +132,19 @@ gaps that size are noise.
 
 ## Reproduce
 
+The commands below use the current **v3** default; the v2 run is identical with `v2`
+in place of `v3`, and `v3-ds` builds from `Qwen3-0.6B-v3-ds` / `labels_deepseek-flash.jsonl`
+alone.
+
 ```bash
 .venv-train/Scripts/python models/tools/llama.cpp/convert_hf_to_gguf.py \
-    models/student/Qwen3-0.6B-v2/final --outtype q8_0 \
-    --outfile models/gguf/emtext-qwen3-0.6b-v2-q8_0.gguf
-ollama create emtext-qwen3-0.6b:v2 -f distill/Modelfile.student
-python -m eval.model_eval --models emtext-qwen3-0.6b:v2 qwen3:0.6b qwen3:14b \
-    --runs 3 --csv eval/results/model_student_v2.csv
-python -m eval.pipeline_eval --llm emtext-qwen3-0.6b:v2 --cells 1 --limit 280 \
-    --speech-rms 150 --csv eval/results/pipeline_student_v2.csv
+    models/student/Qwen3-0.6B-v3/final --outtype q8_0 \
+    --outfile models/gguf/emtext-qwen3-0.6b-v3-q8_0.gguf
+ollama create emtext-qwen3-0.6b:v3 -f distill/Modelfile.student
+python -m eval.model_eval --models emtext-qwen3-0.6b:v3 qwen3:0.6b qwen3:14b \
+    --runs 3 --csv eval/results/model_student_v3.csv
+python -m eval.pipeline_eval --llm emtext-qwen3-0.6b:v3 --cells 1 --limit 280 \
+    --speech-rms 150 --csv eval/results/pipeline_student_v3.csv
 ```
 
 Run the converter **without** `python -I`: it imports the `conversion/` package beside it.

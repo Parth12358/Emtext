@@ -30,6 +30,11 @@ python -m distill.pipeline build --second gemma3:12b    # filter, dedup, split, 
 python -m distill.pipeline status
 ```
 
+The defaults above are the local fallback teachers (`qwen3:14b` primary, `gemma3:12b`
+second). The current v3 set uses the hosted teacher as primary:
+`python -m distill.pipeline label --api deepseek --api-thinking --teacher deepseek-flash`,
+then `qwen3:14b` and `gemma3:12b` as `--only-failed` fallbacks; see the v3 section below.
+
 - **Resumable.** `generate` and `label` append. Ctrl+C is a clean stop, and re-running
   the same command continues. A call that came back offline is retried, not treated as
   done, and `build` may use a fallback teacher's valid label for it. `expand` and

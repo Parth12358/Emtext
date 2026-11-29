@@ -766,17 +766,23 @@ def _eval_lines() -> list[str]:
 
 
 def normalise_read(read: str) -> str:
-    """One house style for every target read: lowercase, comma-joined, no end stop.
+    """One house style for every target read: lowercase sentence starts, comma-joined,
+    no end stop.
 
     The two teachers write differently: qwen3:14b "masking hurt" (0 of 464 pilot
     reads capitalised or punctuated), gemma3:12b "Information. Schedule. Be
     there." (435 capitalised, 392 with a full stop). Mixed, the student learns
     two output styles. This is the 14B's style, which is also SYSTEM_PROMPT's
     examples ("masking hurt", "friendly teasing").
+
+    Deliberately not a full lowercasing: the pronoun "I" keeps its case, and
+    interior proper nouns keep theirs ("missing Liam"). Only the first letter of
+    each sentence piece is folded, so a read can still name the person in context.
     """
     pieces = [p.strip() for p in re.split(r"[.;:!]+(?:\s+|$)", read.strip())]
     # Lowercase the first letter of each sentence piece ("Information. Schedule."
-    # -> "information, schedule"), but never the word "I".
+    # -> "information, schedule"), but never the word "I"; a proper noun at the
+    # start of a piece is still folded, while one inside it is left alone.
     pieces = [p[0].lower() + p[1:] if p[:1].isupper() and not re.match(r"I\b", p) else p
               for p in pieces if p]
     return ", ".join(pieces).strip(" ,")

@@ -296,7 +296,7 @@ python -m venv .venv-train
 .venv-train/Scripts/python -m pip install transformers trl datasets accelerate torch-optimi
 .venv-train/Scripts/python -m distill.train --check-mask     # what carries loss, one row
 .venv-train/Scripts/python -m distill.train --max-steps 10   # timing / memory trial
-.venv-train/Scripts/python -m distill.train                  # full run -> models/student/
+.venv-train/Scripts/python -m distill.train                  # full run; --data defaults to the spec version
 ```
 
 Stop the emtext server and unload Ollama models first: training needs the GPU to itself.
@@ -324,14 +324,19 @@ not rediscovered:
   so nothing is truncated at the 1,536 cap.
 - **`--save-steps` must be set when a run starts.** On `--resume`, transformers keeps the
   checkpoint's interval and only warns.
+- **Refit confidence after training.** The shipped `CONFIDENCE_PLATT_A/B` stay the identity
+  for the student (its `emotion_prob` is not calibrated). After evaluating the new student,
+  run `python -m eval.confidence_eval --csv <pipeline csv> --cell emotion2vec <model> --fit`
+  and change A/B only if the fit improves ECE on adjusted reads. `train.py` records the data
+  manifest and SYSTEM_PROMPT hash in `final/train_summary.json`.
 
 Export and serve: convert `final/` to GGUF Q8_0 with llama.cpp's `convert_hf_to_gguf.py`, then
-`ollama create emtext-qwen3-0.6b:v2 -f distill/Modelfile.student`. That Modelfile's template is
+`ollama create emtext-qwen3-0.6b:v3 -f distill/Modelfile.student`. That Modelfile's template is
 the training format, not the stock `qwen3` one (which appends ` /no_think`). Results, weak
 spots and commands: [`reports/small-interpreter-stage1.md`](../reports/small-interpreter-stage1.md).
 
 Model and data versions live in **private** Hugging Face repos: `Jwbpk/emtext-distill` (tag
-`v2` = this set) and, once evaluated, `Jwbpk/emtext-interpreter-qwen3-0.6b`. The token is
+`v3` = this set) and, once evaluated, `Jwbpk/emtext-interpreter-qwen3-0.6b`. The token is
 the `HF_TOKEN` user environment variable. Keep both repos private until the provenance
 questions below (Gemma terms, DeepSeek terms) are answered.
 

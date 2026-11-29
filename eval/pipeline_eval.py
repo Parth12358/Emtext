@@ -333,7 +333,7 @@ def build_row(cell_id, ser_model, ser_backend, llm_model, meta, cached,
     # The same combination main.py sends on the wire, from the same inputs,
     # so the eval scores what the listener would actually have seen.
     emotion = (llm_out or {}).get("emotion")
-    base, ser_pen = confidence.base_prob(llm_out, voice or None)
+    base, ser_pen, base_is_interpreter = confidence.base_prob(llm_out, voice or None)
     conf = confidence.score(
         tone=tone,
         tone_prob=base,
@@ -342,6 +342,7 @@ def build_row(cell_id, ser_model, ser_backend, llm_model, meta, cached,
         ser_conf=ser_pen,
         voiced_s=cached.get("voiced_s"),
         speaker_label=None,
+        scale_prob=base_is_interpreter,
     )
 
     return {

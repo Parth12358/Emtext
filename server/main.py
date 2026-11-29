@@ -584,7 +584,7 @@ async def _emit(
     # The headline is the voice model's emotion, so an unadjusted read's base
     # is the voice model's own confidence; only an adjusted one uses the
     # interpreter's probability (confidence.base_prob has the measurements).
-    base, ser_pen = confidence.base_prob(result, voice)
+    base, ser_pen, base_is_interpreter = confidence.base_prob(result, voice)
     conf = confidence.score(
         tone=result.get("tone"),
         tone_prob=base,
@@ -593,6 +593,7 @@ async def _emit(
         ser_conf=ser_pen,
         voiced_s=voiced_s,
         speaker_label=label,
+        scale_prob=base_is_interpreter,
     )
 
     # The wire's `emotion` object: the label the clients headline, the voice

@@ -16,12 +16,13 @@ Signals the pipeline already had and was throwing away, plus one it now asks for
   tone_prob     the interpreter's probability for the tone label it chose, i.e.
                 the first-token probability from Ollama's logprobs, Platt-scaled
                 with parameters fitted by `eval.confidence_eval`. This is the
-                BASE score. Verbalised confidence ("I am 80% sure") was rejected
-                on the literature: 7-14B models cluster at 80-100% regardless of
-                accuracy (ECE 0.25-0.30 for Qwen3 8B/14B). Token probability is
-                the cheapest signal that discriminates at all, and scaling it on
-                a couple of hundred labelled cases is what makes the number mean
-                what it says.
+                BASE score for an ADJUSTED read; an unadjusted read's base is
+                `ser_conf`, which is deliberately not Platt-scaled. Verbalised
+                confidence ("I am 80% sure") was rejected on the literature:
+                7-14B models cluster at 80-100% regardless of accuracy (ECE
+                0.25-0.30 for Qwen3 8B/14B). Token probability is the cheapest
+                signal that discriminates at all, and scaling it on a couple of
+                hundred labelled cases is what makes the number mean what it says.
   asr_conf      how sure the transcriber was (exp of its log-probs, backend-
                 specific; None when the backend has none).
   ser_conf      the SER softmax mass on its label (uncalibrated; see §4.8).
@@ -84,8 +85,9 @@ def platt(p: float, a: float | None = None, b: float | None = None) -> float:
     return 1.0 / (1.0 + math.exp(-z))
 
 
-def base_prob(result: dict | None, voice: dict | None) -> tuple[float | None, float | None]:
-    """Which probability is the base, and which SER confidence still applies.
+def base_prob(result: dict | None, voice: dict | None) -> tuple[float | None, float | None, bool]:
+    """Which probability is the base, which SER confidence still applies, and whether
+    the base is the interpreter's (so Platt scaling applies to it).
 
     Since the headline emotion is the voice model's label (2026-09-22), the
     honest probability for an UNADJUSTED read is the voice model's own
@@ -95,14 +97,19 @@ def base_prob(result: dict | None, voice: dict | None) -> tuple[float | None, fl
     When the interpreter DID move the label, its probability for the new one
     is the base and the voice confidence becomes the ordinary penalty input.
 
-    Returns (base, ser_conf_for_penalty). One shared rule for main.py and
-    eval/pipeline_eval.py so the eval scores what the wire carries.
+    The third value matters because CONFIDENCE_PLATT_A/B are fitted on the
+    interpreter's probability, not on the SER's. Applying them to an unadjusted
+    read's ser_confidence was a latent trap: the current identity defaults hide
+    it, but a future --fit on the LLM would otherwise rescale a different signal.
+
+    Returns (base, ser_conf_for_penalty, base_is_interpreter). One shared rule for
+    main.py and eval/pipeline_eval.py so the eval scores what the wire carries.
     """
     result = result or {}
     ser_conf = (voice or {}).get("confidence")
     if voice and not result.get("emotion_adjusted") and isinstance(ser_conf, (int, float)):
-        return float(ser_conf), None
-    return result.get("emotion_prob", result.get("tone_prob")), ser_conf
+        return float(ser_conf), None, False
+    return result.get("emotion_prob", result.get("tone_prob")), ser_conf, True
 
 
 def level(score: float) -> str:
@@ -122,6 +129,7 @@ def score(
     ser_conf: float | None = None,
     voiced_s: float | None = None,
     speaker_label: str | None = None,
+    scale_prob: bool = True,
 ) -> dict:
     """Combine the signals into {"score", "level", "reasons"}. Never raises.
 
@@ -134,7 +142,9 @@ def score(
 
     reasons: list[str] = []
     if isinstance(tone_prob, (int, float)) and 0.0 <= tone_prob <= 1.0:
-        s = platt(float(tone_prob))
+        # Platt is fitted on the interpreter's probability; an unadjusted read's
+        # base is the SER's confidence and must pass through unscaled.
+        s = platt(float(tone_prob)) if scale_prob else float(tone_prob)
     else:
         s = 0.5
         reasons.append(R_NO_PROB)
@@ -189,4 +199,16 @@ if __name__ == "__main__":
 
     assert abs(platt(0.7, 1.0, 0.0) - 0.7) < 1e-9
     print("case 6 OK: identity Platt")
+
+    # An unadjusted read's base is the SER confidence and must not be Platt-scaled;
+    # only an adjusted read (or a text-only read) uses the interpreter's probability.
+    base, ser, scaled = base_prob({"emotion_adjusted": False, "emotion_prob": 0.9},
+                                  {"confidence": 0.7})
+    assert (base, ser, scaled) == (0.7, None, False), (base, ser, scaled)
+    base, ser, scaled = base_prob({"emotion_adjusted": True, "emotion_prob": 0.9},
+                                  {"confidence": 0.7})
+    assert (base, ser, scaled) == (0.9, 0.7, True), (base, ser, scaled)
+    base, ser, scaled = base_prob({"emotion_prob": 0.9}, None)
+    assert (base, ser, scaled) == (0.9, None, True), (base, ser, scaled)
+    print("case 7 OK: Platt applies only to the interpreter's base")
     print("confidence self-test passed")

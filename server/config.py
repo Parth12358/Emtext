@@ -560,23 +560,23 @@ CLIP_RETENTION_S: float = _env_float("CLIP_RETENTION_S", 45.0)
 CLIPS_MAX_FILES: int = _env_int("CLIPS_MAX_FILES", 200)
 
 # --- Confidence (server/confidence.py) ---------------------------------------
-# Every read carries {"score","level","reasons"} on the wire. The base score is
-# the interpreter's first-token probability for its tone label (Ollama
-# logprobs), Platt-scaled; each weak input multiplies it by CONFIDENCE_PENALTY
-# and adds a reason. The numbers here are meant to be SET BY
+# Every read carries {"score","level","reasons"} on the wire. The base is the voice
+# model's confidence for an UNADJUSTED read (the headline is the SER's label) and the
+# interpreter's first-token probability for an ADJUSTED one (Ollama logprobs); only
+# the interpreter path is Platt-scaled. Each weak input multiplies the base by
+# CONFIDENCE_PENALTY and adds a reason. The numbers here are meant to be SET BY
 # `python -m eval.confidence_eval`, which measures how each signal tracks
 # correctness on this pipeline -- hand-tuned thresholds are how a confidence
-# number stops meaning anything. Until that has been run: identity Platt and
-# conservative cut-offs.
+# number stops meaning anything.
 OLLAMA_LOGPROBS: bool = _env_bool("OLLAMA_LOGPROBS", True)   # ask Ollama for token probabilities
-# Measured 2026-09-22 (eval/results/pipeline_conf.csv, emotion2vec x qwen3:14b,
-# 280 RAVDESS clips, parakeet:v3): tone_prob alone has AUROC 0.81 against tone
-# correctness and the composite 0.84; the Platt fit (a=0.35, b=-0.94) moved ECE
-# from 0.187 to 0.186, i.e. nothing, so the identity stays. Wrong reads sit at
-# tone_prob 0.6-0.9; correct ones at ~1.0. With the cut-offs below the listener
-# sees: high 63 reads at 97% accuracy, medium 175 at 83%, low 41 at 17%.
-# Caveat: 68% of those clips are under 1.5 s voiced, so nearly every RAVDESS
-# read carries the "too short" penalty; live speech is longer and lands higher.
+# Historical 14B run (eval/results/pipeline_conf.csv, 2026-09-22, 280 RAVDESS clips):
+# tone_prob AUROC 0.81 and composite 0.84; the Platt fit (a=0.35, b=-0.94) moved ECE
+# 0.187 -> 0.186, i.e. nothing, so the identity stayed. The shipped student v3
+# (eval/results/pipeline_student_v3.csv, same clips) measures emotion_prob AUROC 0.51
+# and ser_confidence 0.78: the LLM probability is not calibrated, so the fit is still
+# not applied and A/B stay identity. With the cut-offs below the student gives high 18
+# reads at 100%, medium 230 at 91%, low 32 at 69%. Re-run confidence_eval after a
+# retrain; RAVDESS is acted and short, so the levels are a ceiling, not live numbers.
 CONFIDENCE_PLATT_A: float = _env_float("CONFIDENCE_PLATT_A", 1.0)
 CONFIDENCE_PLATT_B: float = _env_float("CONFIDENCE_PLATT_B", 0.0)
 CONFIDENCE_HIGH: float = _env_float("CONFIDENCE_HIGH", 0.9)   # >= this renders as before

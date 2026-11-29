@@ -77,11 +77,16 @@ DEFAULT_TEACHER = "qwen3:14b"
 SCENARIOS_PER_CALL = 6
 # Earlier lines per scenario: mostly one or two, as in a real exchange; some
 # with none, because the first line after a silence has no context either.
-CONTEXT_LENGTHS = (0, 1, 1, 2, 2, 2, 3, 4)
+# v3-r2 (2026-11-28) added 5, 6 and 8 (3 of 19 draws, ~16%): up to v3 the
+# student never saw more than 4 earlier lines, while production keeps up to
+# CONTEXT_LINES (12) once a conversation has run a while. The short shares are
+# kept in the old proportions. Recorded in every manifest as `context_lengths`.
+CONTEXT_LENGTHS = (0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 3, 3, 4, 4, 5, 6, 8)
 GEN_TEMPERATURE = 0.9
 # Six scenarios with up to four earlier lines each run ~1,000-1,500 tokens of
-# JSON; 1,600 truncated an occasional call mid-object (JSONDecodeError).
-GEN_NUM_PREDICT = 2400
+# JSON; 1,600 truncated an occasional call mid-object (JSONDecodeError). With
+# up to eight earlier lines (v3-r2) a call can need about twice that.
+GEN_NUM_PREDICT = 3600
 VARIANTS_PER_SCENARIO = 2
 VAL_SHARE = 0.05
 
@@ -1012,6 +1017,9 @@ def build(args: argparse.Namespace, out: Path) -> None:
                                  if final and t2 else None),
         "per_cell": dict(sorted(per_cell.items())),
         "voice_confidence": {"confident": voice.CONFIDENT, "low": voice.LOW_CONF},
+        # What the scenarios were actually generated with (not the constant now).
+        "context_lengths": dict(sorted(Counter(
+            len(s.get("context") or []) for s in _read_jsonl(out / "scenarios.jsonl")).items())),
         "decisions": ["english only", "emotion2vec-shaped hints only (no valence)",
                       "no public corpora seeded yet"],
     }

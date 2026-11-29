@@ -437,13 +437,16 @@ SPEAKER_ENABLED: bool = _env_bool("SPEAKER_ENABLED", True)
 SPEAKER_MODEL: str = _env_str("SPEAKER_MODEL", "cam++")
 SPEAKER_DEVICE: str = _env_str("SPEAKER_DEVICE", "cpu")
 # Where the user's enrolled voiceprint lives: EMBEDDINGS only, never audio.
-# models/ is gitignored. Delete the file (or DELETE /api/speaker) to forget it.
+# Relative paths resolve against the project root (like clips/logs), not the
+# process cwd. models/ is gitignored. Delete the file (or DELETE /api/speaker)
+# to forget it.
 SPEAKER_PROFILE_PATH: str = _env_str("SPEAKER_PROFILE_PATH", "models/speaker_user.json")
 
 # A custom interpreter system prompt saved from the dashboard (server/prompt_store.py),
-# with its last few versions. models/ is gitignored. Delete the file, or press "Use
-# built-in" on the dashboard, to go back to the measured SYSTEM_PROMPT. Only the
-# server loads it; eval/ and distill/ always use the built-in prompt.
+# with its last few versions. Relative paths resolve against the project root.
+# models/ is gitignored. Delete the file, or press "Use built-in" on the dashboard,
+# to go back to the measured SYSTEM_PROMPT. Only the server loads it; eval/ and
+# distill/ always use the built-in prompt.
 PROMPT_OVERRIDE_PATH: str = _env_str("PROMPT_OVERRIDE_PATH", "models/interpreter_prompt.json")
 # The built-in prompt is ~4,250 chars (~1k tokens). The cap keeps the prompt plus 12 context lines
 # well inside the 4096-token context (an overflow silently cuts the system prompt).
@@ -553,8 +556,8 @@ MODEL_SWITCH_COOLDOWN_S: float = _env_float("MODEL_SWITCH_COOLDOWN_S", 10.0)
 # writes the utterances heard during the hold to disk as one clip, and the
 # device shows a visible "saved" confirmation. See README.md (wire protocol) for the contract.
 CLIPS_ENABLED: bool = _env_bool("CLIPS_ENABLED", True)
-# Where clips land: a wav + json sidecar per clip, relative to the cwd (the
-# project root). No database, per the brief -- the directory IS the index.
+# Where clips land: a wav + json sidecar per clip, relative to the project root
+# (not the process cwd). No database, per the brief -- the directory IS the index.
 CLIPS_DIR: str = _env_str("CLIPS_DIR", "clips")
 # How much recent audio each connection keeps in memory so that a `save`
 # arriving a few seconds after the `read` still finds it. The read lands

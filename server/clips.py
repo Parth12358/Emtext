@@ -130,8 +130,23 @@ class Recent:
 # Persistence
 # ---------------------------------------------------------------------------
 
+_ROOT = Path(__file__).resolve().parent.parent
+
+
 def _clips_dir() -> Path:
-    return Path(config.CLIPS_DIR)
+    """Clip directory, resolved against the project root like logs/ and models/.
+
+    The default is relative ("clips"); resolving against the cwd meant a server
+    started from anywhere else wrote clips somewhere different from the
+    transcript log, prompt store and model directories.
+    """
+    p = Path(config.CLIPS_DIR)
+    return p if p.is_absolute() else _ROOT / p
+
+
+def directory() -> Path:
+    """The resolved clip directory, for the dashboard's display."""
+    return _clips_dir()
 
 
 def _count_clips() -> int:

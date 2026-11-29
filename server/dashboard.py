@@ -325,7 +325,7 @@ async def list_clips(token: str | None = Query(None),
     items = await loop.run_in_executor(None, clips.list_clips)
     return {
         "clips": items,
-        "dir": str(Path(config.CLIPS_DIR).resolve()),
+        "dir": str(clips.directory().resolve()),
         "max": config.CLIPS_MAX_FILES,
         "enabled": config.CLIPS_ENABLED,
     }

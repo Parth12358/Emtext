@@ -83,6 +83,10 @@ LABELS = ("user", "other", "mixed", "unknown")
 # emit zero frames and the embedding is garbage.
 _MIN_SAMPLES = int(0.4 * config.SAMPLE_RATE)
 
+# The profile default is relative ("models/speaker_user.json"); resolve it against
+# the project root, like clips/logs/prompts/ASR models, not the process cwd.
+_ROOT = Path(__file__).resolve().parent.parent
+
 _model = None
 _lock = threading.Lock()   # funasr models are not documented thread-safe
 
@@ -246,7 +250,8 @@ class Profile:
 
     def __init__(self, path: str | None = None) -> None:
         self._lock = threading.RLock()
-        self.path = Path(path or config.SPEAKER_PROFILE_PATH)
+        p = Path(path or config.SPEAKER_PROFILE_PATH)
+        self.path = p if p.is_absolute() else _ROOT / p
         self.embeddings: list[np.ndarray] = []
         self.centroid: np.ndarray | None = None
         self.updated_at: float | None = None

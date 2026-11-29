@@ -32,6 +32,7 @@ import logging
 import secrets
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 import numpy as np
@@ -257,6 +258,27 @@ def _token_ok(supplied: str) -> bool:
     return secrets.compare_digest(
         supplied.encode("utf-8"), config.AUTH_TOKEN.encode("utf-8")
     )
+
+
+def _origin_ok(ws: WebSocket) -> bool:
+    """Reject a cross-site browser socket when no token authenticates it.
+
+    With AUTH_TOKEN set, the first-frame token is the credential and any Origin
+    is fine -- remote.html exists to point at another host. With no token, the
+    only default exposure is loopback, and a WebSocket is exempt from the
+    same-origin policy, so a random web page could otherwise stream to it.
+    Non-browser clients (the ESP32) send no Origin and are allowed.
+    """
+    origin = ws.headers.get("origin")
+    if not origin or config.AUTH_TOKEN is not None:
+        return True
+    host = ws.headers.get("host")
+    if not host:
+        return False
+    try:
+        return urlsplit(origin).netloc.lower() == host.lower()
+    except ValueError:
+        return False
 
 
 def _log_task_error(task: asyncio.Task) -> None:
@@ -686,6 +708,15 @@ async def _save_clip(ws: WebSocket, entries: list[dict], cid: int) -> None:
 @app.websocket("/stream")
 async def stream(ws: WebSocket) -> None:
     await ws.accept()
+
+    # Before the token wait: a browser page from another origin cannot open this
+    # socket when AUTH_TOKEN is unset. See _origin_ok for the token/no-token rule.
+    if not _origin_ok(ws):
+        metrics.record_event("origin_rejected")
+        log.warning("rejected /stream from cross-site origin %s (AUTH_TOKEN unset)",
+                    ws.headers.get("origin"))
+        await _close_quietly(ws, code=1008)
+        return
 
     # --- handshake: first frame is the auth token (TEXT) --------------------
     # Bounded on three axes, because everything before the token check is work

@@ -28,8 +28,10 @@ Shape, and why each phase is separate
 3. **label** -- the teacher answers every row through the real
    `Interpreter.interpret`, so the system prompt, schema, `think: false` and
    load options are production's byte for byte. Before each call the rendered
-   prompt is re-checked against the stored one, so an interpreter edit between
-   expand and label is caught instead of silently mislabelling. Append-only
+   prompt is re-checked against the stored one, and every label records the hash
+   of both the user prompt and SYSTEM_PROMPT. `build` re-renders again and checks
+   both hashes, so an interpreter or prompt edit between phases is rejected as
+   `stale_label` instead of silently mislabelling. Append-only
    `labels_<model>.jsonl`; Ctrl+C is a clean stop and re-running resumes.
 4. **build** -- keeps a row only when the teacher's tone AND emotion fall inside
    the rule-derived accepted sets (`distill.spec`), its read is at most 5 words
@@ -62,7 +64,7 @@ from pathlib import Path
 import httpx
 
 from distill import spec, voice  # voice first: it switches SER off before server.config loads
-from server import config
+from server import config, prompt_store
 from server.interpreter import (EMOTIONS, SYSTEM_PROMPT, TONES, _EMOTION_SYNONYMS,
                                 _TONE_SYNONYMS, Interpreter, _describe_voice, load_options)
 
@@ -119,6 +121,18 @@ def _norm(text: str) -> str:
 
 def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _system_sha() -> str:
+    """Full hash of the system prompt the labels and the training rows must share.
+
+    The per-row `prompt_sha` covers only the USER prompt. Without this, a change to
+    SYSTEM_PROMPT between label and build is invisible: the teacher answered the old
+    prompt and build writes the new one. Recorded on every new label, and checked at
+    build against the built-in prompt (or, for labels made before this field existed,
+    against the previous manifest's hash).
+    """
+    return hashlib.sha256(SYSTEM_PROMPT.encode("utf-8")).hexdigest()
 
 
 def _model_slug(model: str) -> str:
@@ -454,6 +468,12 @@ async def _label_async(args: argparse.Namespace, out: Path) -> None:
     rows = _read_jsonl(out / "rows.jsonl")
     if not rows:
         raise SystemExit("no rows.jsonl yet: run generate, then expand")
+    if prompt_store.override() is not None:
+        # Interpreter.interpret would use the dashboard override, while build always
+        # writes the built-in prompt into the training rows. Refuse rather than
+        # silently produce labels for a system prompt the student will never see.
+        raise SystemExit("label: a dashboard system-prompt override is active; distill must "
+                         "label with the built-in SYSTEM_PROMPT (restart without it)")
     if args.only_failed:
         # A fallback teacher only matters where the primary broke the rules (build
         # uses it nowhere else), so label just those rows. v3 (2026-11-24): the local
@@ -499,6 +519,7 @@ async def _label_async(args: argparse.Namespace, out: Path) -> None:
                 res = await interp.interpret(row["line"], row["voice"], row["who"])
                 _append(fh, {"id": row["id"], "model": args.teacher,
                              "prompt_sha": _sha(row["prompt"]),
+                             "system_sha": _system_sha(),
                              "emotion": res["emotion"], "tone": res["tone"], "read": res["read"],
                              "tone_prob": res.get("tone_prob"),
                              "emotion_prob": res.get("emotion_prob"),
@@ -628,6 +649,7 @@ async def _label_api_async(args: argparse.Namespace, out: Path) -> None:
             _append(fh, {"id": row["id"], "model": args.teacher, "api": args.api,
                          "served_model": data.get("model"), "thinking": args.api_thinking,
                          "prompt_sha": _sha(row["prompt"]),
+                         "system_sha": _system_sha(),
                          **(ans or {"emotion": None, "tone": None, "read": "(teacher failed)"}),
                          "tone_prob": None, "emotion_prob": None,  # no logprobs requested
                          "offline": ans is None, "error": err or None,
@@ -768,21 +790,47 @@ def _read_problem(read: str, line: str) -> str | None:
     return None
 
 
-def label_problem(r: dict, lab: dict | None) -> str | None:
-    """Why one teacher's answer cannot be this row's target, or None."""
+def label_problem(r: dict, lab: dict | None, system_sha: str | None = None,
+                  legacy_sha: str | None = None) -> str | None:
+    """Why one teacher's answer cannot be this row's target, or None.
+
+    `system_sha` is the current built-in SYSTEM_PROMPT hash. A label that records a
+    different one was answered under another system prompt, so its target is not what
+    the training row will contain. Labels created before `system_sha` existed fall back
+    to `legacy_sha` (the previous manifest's hash), which still catches a prompt edit
+    made before rebuild; with neither, the label is accepted as legacy.
+    """
     if lab is None:
         return "unlabelled"
+    lab_sys = lab.get("system_sha")
+    if system_sha and lab_sys and lab_sys != system_sha:
+        return "stale_label"
+    if system_sha and not lab_sys and legacy_sha and legacy_sha != system_sha:
+        return "stale_label"
     if lab.get("prompt_sha") and lab["prompt_sha"] != _sha(r["prompt"]):
         # rows.jsonl was re-expanded with different input since labelling;
         # this answer was given to a prompt the row no longer has.
         return "stale_label"
-    if lab["offline"]:
+    if lab.get("offline"):
         return "offline"
     if lab["tone"] not in r["expect_tone"]:
         return "tone_outside_rules"
     if lab["emotion"] not in r["expect_emotion"]:
         return "emotion_outside_rules"
     return _read_problem(lab["read"], r["line"])
+
+
+def _render_prompt(r: dict) -> str:
+    """Rebuild the user prompt with the CURRENT code, for build's staleness check.
+
+    The label phase checks this once per row, but an edit made between label and
+    build would otherwise slip through: the row and its `prompt_sha` would agree on
+    the old text while the shipped interpreter renders a different one.
+    """
+    interp = Interpreter(None)  # _build_prompt never touches a client
+    for w, line in r["context"]:
+        interp.remember(line, w)
+    return interp._build_prompt(r["line"], _describe_voice(r["voice"]), r["who"])
 
 
 # Reasons a fallback teacher's label may replace the primary's at build: the answer
@@ -802,6 +850,18 @@ def build(args: argparse.Namespace, out: Path) -> None:
              for m in args.also]
     if not rows or not t1:
         raise SystemExit("need rows.jsonl and the teacher's labels: run expand and label first")
+
+    # A prompt edit between label and build is not visible in the per-row prompt_sha.
+    # New labels carry system_sha; for older labels, the previous manifest is the only
+    # record of the prompt they were made under, so use it when it exists.
+    prev = {}
+    if (out / "manifest.json").is_file():
+        try:
+            prev = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            prev = {}
+    system_sha = _system_sha()
+    legacy_sha = prev.get("system_prompt_sha256") if isinstance(prev, dict) else None
 
     # Scenario-level filters first: a duplicated or leaked LINE removes every
     # variant of it, since the variants differ only in voice.
@@ -826,8 +886,10 @@ def build(args: argparse.Namespace, out: Path) -> None:
             why, lab, source = "eval_leak", first, args.teacher
         elif r["scenario"] in dups:
             why, lab, source = "near_duplicate", first, args.teacher
+        elif _render_prompt(r) != r["prompt"]:
+            why, lab, source = "stale_label", first, args.teacher
         else:
-            why, lab, source = label_problem(r, first), first, args.teacher
+            why, lab, source = label_problem(r, first, system_sha, legacy_sha), first, args.teacher
             # Rule-gated fallback: when the primary teacher's answer breaks the
             # prompt's own rules but the second teacher's satisfies them, the row
             # is kept with the second's label. Found in the 2026-10-25 pilot:
@@ -839,7 +901,7 @@ def build(args: argparse.Namespace, out: Path) -> None:
                 if not why or args.no_fallback or why not in FIXABLE:
                     break
                 cand = labs.get(r["id"])
-                if cand and label_problem(r, cand) is None:
+                if cand and label_problem(r, cand, system_sha, legacy_sha) is None:
                     why, lab, source = None, cand, model
         agree = bool(first and second and not first["offline"] and not second["offline"]
                      and second["tone"] == first["tone"]
@@ -920,7 +982,7 @@ def build(args: argparse.Namespace, out: Path) -> None:
     manifest = {
         "name": out.name, "spec": spec.SPEC_VERSION,
         "built_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "system_prompt_sha256": hashlib.sha256(SYSTEM_PROMPT.encode("utf-8")).hexdigest(),
+        "system_prompt_sha256": system_sha,
         "generator": sorted({s.get("generator") for s in _read_jsonl(out / "scenarios.jsonl")}),
         "teacher": args.teacher, "second_teacher": args.second, "fallback_teachers": args.also,
         "require_agree": args.require_agree,

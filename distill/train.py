@@ -33,6 +33,7 @@ Why each non-default choice
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import time
@@ -61,6 +62,45 @@ def _load(data_dir: Path) -> dict:
     ds = load_dataset("json", data_files=files)
     # Per-row template kwargs: TRL passes them to apply_chat_template.
     return ds.map(lambda _: {"chat_template_kwargs": {"enable_thinking": False}})
+
+
+def _read_manifest(data_dir: Path) -> dict:
+    path = data_dir / "manifest.json"
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _check_manifest(ds: dict, manifest: dict) -> None:
+    """Refuse a data folder whose system prompt or row counts do not match its manifest.
+
+    This is the last point before the GPU: it does not prove the rows match the
+    production prompt, but it does catch a hand-edited/rebuilt data file that no
+    longer represents what `distill.pipeline build` labelled and recorded.
+    """
+    if not manifest:
+        return
+    want = manifest.get("system_prompt_sha256")
+    if want:
+        systems = {row["prompt"][0]["content"] for row in ds["train"]}
+        got = {hashlib.sha256(s.encode("utf-8")).hexdigest() for s in systems}
+        if got != {want}:
+            raise SystemExit(
+                "train: train.jsonl system prompt does not match manifest "
+                f"system_prompt_sha256 ({', '.join(sorted(sha[:12] for sha in got))} vs "
+                f"{str(want)[:12]}); rebuild the dataset before training"
+            )
+    for split in ("train", "val"):
+        expected = manifest.get(split)
+        if isinstance(expected, int) and expected != len(ds[split]):
+            raise SystemExit(
+                f"train: manifest says {expected} {split} rows, {split}.jsonl has "
+                f"{len(ds[split])}; rebuild the dataset before training"
+            )
 
 
 class _Progress(TrainerCallback):
@@ -131,11 +171,17 @@ def main() -> None:
     data_dir = ROOT / "data" / "distill" / args.data
     out = Path(args.out) if args.out else ROOT / "models" / "student" / \
         f"{args.model.split('/')[-1]}-{args.data}"
+    manifest = _read_manifest(data_dir)
     device = "xpu" if torch.xpu.is_available() else "cpu"
     print(f"train: {args.model} on {data_dir.name} -> {out} ({device})", flush=True)
+    if manifest:
+        print(f"  data: spec {manifest.get('spec', '?')}, "
+              f"SYSTEM_PROMPT {str(manifest.get('system_prompt_sha256'))[:12]}, "
+              f"{manifest.get('train')} train / {manifest.get('val')} val", flush=True)
 
     tok = AutoTokenizer.from_pretrained(args.model)
     ds = _load(data_dir)
+    _check_manifest(ds, manifest)
     model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16)
 
     cfg = SFTConfig(
@@ -185,7 +231,13 @@ def main() -> None:
         tok.save_pretrained(str(out / "final"))
         metrics = trainer.evaluate()
         (out / "final" / "train_summary.json").write_text(
-            json.dumps({"args": vars(args), "eval": metrics}, indent=2), encoding="utf-8")
+            json.dumps({
+                "args": vars(args),
+                "eval": metrics,
+                "data_manifest": ({k: manifest.get(k) for k in
+                                   ("name", "spec", "system_prompt_sha256", "kept", "train", "val")}
+                                  if manifest else None),
+            }, indent=2), encoding="utf-8")
         print(f"saved {out / 'final'}  eval {metrics}", flush=True)
 
 

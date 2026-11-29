@@ -11,8 +11,11 @@ One row is one interpreter call: earlier lines (sometimes speaker-tagged), an op
 voice hint, and the newest line, mapped to the teacher's `{"emotion","tone","read"}`.
 The input is rendered by `Interpreter._build_prompt` itself, and the label comes from
 the real `Interpreter.interpret`. The training distribution is therefore production's
-prompt, schema and request options byte for byte, and an edit to `interpreter.py`
-between phases is caught rather than silently mixed in.
+prompt, schema and request options byte for byte. Every new label records the hash of
+`SYSTEM_PROMPT` as well as the rendered user prompt, and `build` re-renders the user
+prompt and checks both hashes, so an edit between label and build is rejected as
+`stale_label` instead of silently mixed in. (Labels made before the `system_sha` field
+existed are checked against the previous `manifest.json`'s `system_prompt_sha256`.)
 
 ## Running it
 
@@ -268,6 +271,10 @@ Generator faults found and fixed in the pilot, so they are not rediscovered:
 
 Training notes:
 
+- **A `SYSTEM_PROMPT` edit invalidates the set.** New labels carry its hash and `build`
+  rejects mismatches, and `train.py` refuses data whose system message disagrees with
+  the manifest. After editing the prompt, rebuild and relabel; retraining the old set
+  would pair old labels with a new system prompt.
 - **The JSON key order is `emotion`, `tone`, `read`.** It matches what the schema makes
   the teacher emit, and `_tone_prob` reads the first token of the value.
 - **A shortened system prompt is possible** (design §1): replace the system message at

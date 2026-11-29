@@ -1244,6 +1244,11 @@ async def stream(ws: WebSocket) -> None:
             asr_task.cancel()
         for task in pending | live_tasks | save_tasks:
             task.cancel()
+        # One event-loop turn so the cancelled tasks run their finally blocks and
+        # cannot interleave context/recent updates with the tail below. Do NOT
+        # await them: an executor ASR/SER job cannot be cancelled and could pin
+        # this disconnect path for its full run.
+        await asyncio.sleep(0)
 
         # Flush a trailing utterance if the client dropped mid-sentence. Worth
         # doing -- a real client that drops mid-sentence still wants the read --

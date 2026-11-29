@@ -756,7 +756,10 @@ async def stream(ws: WebSocket) -> None:
 
     # Hold strong references to fire-and-forget tasks. asyncio only keeps weak
     # references, so without this a task could be garbage-collected mid-flight.
+    # `pending` is utterance tasks only: it drives MAX_INFLIGHT_UTTERANCES, so
+    # clip saves get their own set and cap (a save burst must not drop reads).
     pending: set[asyncio.Task] = set()
+    save_tasks: set[asyncio.Task] = set()
 
     # Reads leave in audio order (see _Turns), whichever task produced them.
     turns = _Turns()
@@ -1119,9 +1122,14 @@ async def stream(ws: WebSocket) -> None:
                             await _send(ws, {"type": "saved", "id": hi,
                                              "ok": False, "error": "no audio"})
                         else:
+                            if len(save_tasks) >= config.MAX_INFLIGHT_SAVES:
+                                metrics.record_event("clip_failed")
+                                await _send(ws, {"type": "saved", "id": hi, "ok": False,
+                                                 "error": "clip save already in flight"})
+                                continue
                             task = asyncio.create_task(_save_clip(ws, entries, hi))
-                            pending.add(task)
-                            task.add_done_callback(pending.discard)
+                            save_tasks.add(task)
+                            task.add_done_callback(save_tasks.discard)
                             task.add_done_callback(_log_task_error)
                     # Any other type is ignored: additive protocol, unknown
                     # frames are never fatal.
@@ -1199,7 +1207,7 @@ async def stream(ws: WebSocket) -> None:
         gap_task.cancel()
         if asr_task is not None:
             asr_task.cancel()
-        for task in pending | live_tasks:
+        for task in pending | live_tasks | save_tasks:
             task.cancel()
 
         # Flush a trailing utterance if the client dropped mid-sentence. Worth

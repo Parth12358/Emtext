@@ -517,6 +517,11 @@ MAX_CONNECTIONS: int = _env_int("MAX_CONNECTIONS", 32)
 # never queued -- dropping a word beats an unbounded queue that ends in an OOM.
 # 3 is well clear of conversational speech, which produces about one per second.
 MAX_INFLIGHT_UTTERANCES: int = _env_int("MAX_INFLIGHT_UTTERANCES", 3)
+# Clip saves in flight per connection. A save is file I/O in the executor, so it
+# must NOT share the utterance counter above: a burst of `save` frames would
+# otherwise make on_closed drop reads meant for the live conversation. Over this
+# limit the save is refused (`saved` ok:false) rather than queued.
+MAX_INFLIGHT_SAVES: int = _env_int("MAX_INFLIGHT_SAVES", 2)
 
 # Close a connection that has sent no audio for this long. The keepalive pings
 # were holding idle sockets open indefinitely, which is exactly what an attacker

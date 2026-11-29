@@ -376,18 +376,35 @@ class Session:
     instead of against a bare threshold -- the ~7-point win from docs/status/TODO.md. It is
     a property of the conversation, not of the user, so it is never persisted
     and resets with the connection.
+
+    Thread-safe: one connection can have several utterance and live-split tasks
+    in the executor calling `identify()` at once, all sharing this session.
     """
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._sum: np.ndarray | None = None
         self._n = 0
         self.counts: dict[str, int] = {k: 0 for k in LABELS}
 
     @property
     def partner(self) -> np.ndarray | None:
-        return _unit(self._sum) if self._sum is not None and self._n else None
+        with self._lock:
+            return _unit(self._sum) if self._sum is not None and self._n else None
 
     def update_partner(self, windows: list[np.ndarray]) -> None:
+        with self._lock:
+            self._update_partner_locked(windows)
+
+    def record(self, label: str, windows: list[np.ndarray] | None = None) -> None:
+        """One identify() result: bump the label counter and feed the partner centroid."""
+        with self._lock:
+            self.counts[label] = self.counts.get(label, 0) + 1
+            if label == "other" and windows:
+                self._update_partner_locked(windows)
+
+    def _update_partner_locked(self, windows: list[np.ndarray]) -> None:
+        """Caller holds `_lock`."""
         for w in windows:
             self._sum = w.copy() if self._sum is None else self._sum + w
             self._n += 1
@@ -454,9 +471,7 @@ def identify(audio: np.ndarray, session: Session | None = None) -> dict | None:
         partner = session.partner if session is not None else None
         label, frac, mean_cos = classify_windows(windows, user, partner)
         if session is not None:
-            session.counts[label] = session.counts.get(label, 0) + 1
-            if label == "other":
-                session.update_partner(windows)
+            session.record(label, windows if label == "other" else None)
         return {
             "label": label,
             "score": round(frac, 3),

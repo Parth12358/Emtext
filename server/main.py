@@ -785,6 +785,7 @@ async def stream(ws: WebSocket) -> None:
     partials = ws.query_params.get("partial") in ("1", "true", "yes")
     live_asr = streaming.Live() if streaming.available() else None
     asr_q: asyncio.Queue[bytes] = asyncio.Queue()
+    asr_queued = 0         # bytes in asr_q; bounded by STREAMING_QUEUE_MAX_BYTES
     abs_received = 0       # samples received on this connection
     emitted_until = 0      # samples already handed out as utterances / pieces
     last_tokens: list[tuple[str, int]] = []
@@ -806,13 +807,14 @@ async def stream(ws: WebSocket) -> None:
 
     async def stream_worker() -> None:
         """Feed queued audio to the streaming recognizer, one decode at a time."""
-        nonlocal last_tokens, force_split, force_until
+        nonlocal last_tokens, force_split, force_until, asr_queued
         loop = asyncio.get_running_loop()
         carry = b""
         while True:
             parts = [await asr_q.get()]
             while not asr_q.empty():          # catch up in one decode if we fell behind
                 parts.append(asr_q.get_nowait())
+            asr_queued -= sum(len(p) for p in parts)
             buf = carry + b"".join(parts)
             carry = buf[len(buf) & ~1:]       # keep an odd trailing byte for next time
             buf = buf[:len(buf) & ~1]
@@ -1128,7 +1130,15 @@ async def stream(ws: WebSocket) -> None:
             last_audio = time.monotonic()
             abs_received += len(data) // 2
             if live_asr is not None:
-                asr_q.put_nowait(data)
+                # Bounded by bytes, not messages: a frame can be any size up to
+                # WS_MAX_MESSAGE_BYTES. Dropping the new chunk keeps the read loop
+                # non-blocking and lets the decoder catch up; the offline path
+                # (segmenter -> Parakeet) still receives every frame.
+                if asr_queued + len(data) <= config.STREAMING_QUEUE_MAX_BYTES:
+                    asr_q.put_nowait(data)
+                    asr_queued += len(data)
+                else:
+                    metrics.record_event("streaming_queue_full")
             # Lock-free by design -- see metrics.client_seen. One dict write per
             # frame, so the read loop is not made to wait on telemetry.
             metrics.client_seen(client_id, audio_bytes=len(data))

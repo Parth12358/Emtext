@@ -147,6 +147,12 @@ STREAMING_ENDPOINT_S: float = _env_float("STREAMING_ENDPOINT_S", 0.6)
 STREAM_ENDPOINT_CUT: bool = _env_bool("STREAM_ENDPOINT_CUT", True)
 # Partial frames are sent at most this often (they are also sent on every endpoint).
 PARTIAL_MIN_INTERVAL_S: float = _env_float("PARTIAL_MIN_INTERVAL_S", 0.15)
+# Cap on audio waiting for the streaming recognizer, in bytes. The read loop must
+# never block (it also feeds the segmenter), but an unbounded queue lets a client
+# sending faster than the decoder grow memory without bound. 1 MB is ~31 s of
+# 16 kHz int16; past it the NEW chunk is dropped and counted, while the offline
+# Parakeet path still sees every frame.
+STREAMING_QUEUE_MAX_BYTES: int = _env_int("STREAMING_QUEUE_MAX_BYTES", 1_000_000)
 
 # --- Adaptive threshold ------------------------------------------------------
 # SPEECH_RMS alone was the wrong shape for this product. It is an ABSOLUTE

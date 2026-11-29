@@ -30,6 +30,7 @@ import json
 import logging
 import re
 import secrets
+import threading
 import time
 import wave
 from collections import OrderedDict
@@ -46,6 +47,11 @@ log = logging.getLogger(__name__)
 # against path traversal through `GET /api/clips/{id}/audio`. Validate the
 # string before touching the filesystem -- never the other way round.
 _CLIP_ID = re.compile(r"^\d{8}T\d{6}_\d+_[0-9a-f]{4}$")
+
+# Saves run in the executor and can overlap. Serialise them so the cap check and
+# the two file writes are one transaction; otherwise two saves can both see room
+# and push the store over CLIPS_MAX_FILES.
+_save_lock = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
@@ -129,10 +135,17 @@ def _clips_dir() -> Path:
 
 
 def _count_clips() -> int:
+    """Distinct valid clip ids on disk, by wav OR sidecar.
+
+    Counting `.json` alone missed an orphan WAV left when the sidecar write
+    failed (disk full, crash) and let it bypass CLIPS_MAX_FILES. A stem seen in
+    either file type counts once, so a complete clip is not double-counted.
+    """
     d = _clips_dir()
     if not d.is_dir():
         return 0
-    return sum(1 for p in d.glob("*.json") if _CLIP_ID.match(p.stem))
+    return len({p.stem for ext in ("*.wav", "*.json") for p in d.glob(ext)
+                if _CLIP_ID.match(p.stem)})
 
 
 def _speaker_meta(who: Any) -> dict[str, Any] | None:
@@ -177,6 +190,12 @@ def save(entries: list[dict[str, Any]]) -> tuple[str | None, str | None]:
     if not parts:
         return None, "no audio"
 
+    with _save_lock:
+        return _save_entries(parts)
+
+
+def _save_entries(parts: list[dict[str, Any]]) -> tuple[str | None, str | None]:
+    """The actual write. Caller holds `_save_lock`; never raises."""
     try:
         d = _clips_dir()
         d.mkdir(parents=True, exist_ok=True)
@@ -241,7 +260,8 @@ def save(entries: list[dict[str, Any]]) -> tuple[str | None, str | None]:
             "utterances": utterances,
         }
         # Sidecar last, so a crash mid-write leaves an orphan wav (ignored by
-        # the listing) rather than a listed clip with no audio.
+        # the listing, but still counted by _count_clips) rather than a listed
+        # clip with no audio.
         json_path.write_text(json.dumps(meta, indent=1), encoding="utf-8")
         log.info("clip saved: %s (%.1fs, %r)", clip_id, meta["duration_s"],
                  (meta["transcript"] or "")[:60])

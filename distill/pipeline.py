@@ -485,13 +485,16 @@ async def _label_async(args: argparse.Namespace, out: Path) -> None:
                      _read_jsonl(out / f"labels_{_model_slug(m)}.jsonl")}
             if not prior:
                 raise SystemExit(f"label --only-failed: no labels from {m} yet")
-            # The primary must have FAILED the row (never labelled = not a candidate
-            # yet); a later fallback that never labelled it has not rescued it.
-            failed = FIXABLE if k == 0 else FIXABLE + ("unlabelled", "offline")
+            # --only-failed re-labels rows the primary actually answered and broke
+            # the rules. Offline/unlabelled rows are missing answers, not verdicts;
+            # re-running `label` retries those, so a fallback is not used for them.
+            failed = ONLY_FAILED if k == 0 else FIXABLE
             rows = [r for r in rows if label_problem(r, prior.get(r["id"])) in failed]
         print(f"label: {len(rows)} rows where {args.only_failed} all broke the rules", flush=True)
     path = out / f"labels_{_model_slug(args.teacher)}.jsonl"
-    done = {r["id"] for r in _read_jsonl(path)}
+    # An offline row is a failed call, not a label: leave it out of `done` so the
+    # next run retries it and a later build can still use a fallback teacher.
+    done = {r["id"] for r in _read_jsonl(path) if not r.get("offline")}
     todo = [r for r in rows if r["id"] not in done]
     print(f"label: teacher {args.teacher}, {len(done)} done, {len(todo)} to go", flush=True)
     if not todo:
@@ -587,7 +590,8 @@ async def _label_api_async(args: argparse.Namespace, out: Path) -> None:
     if args.limit:
         rows = rows[:args.limit]
     path = out / f"labels_{_model_slug(args.teacher)}.jsonl"
-    done = {r["id"] for r in _read_jsonl(path)}
+    # As in _label_async: a failed API answer is retryable, not final.
+    done = {r["id"] for r in _read_jsonl(path) if not r.get("offline")}
     todo = [r for r in rows if r["id"] not in done]
     print(f"label: teacher {args.teacher} via {args.api} "
           f"(thinking {'on' if args.api_thinking else 'off'}), {len(done)} done, "
@@ -834,9 +838,15 @@ def _render_prompt(r: dict) -> str:
 
 
 # Reasons a fallback teacher's label may replace the primary's at build: the answer
-# broke the rules. Not offline / stale / unlabelled, which say nothing about the row.
+# broke the rules, or the primary never produced one. Not stale, which means the row
+# itself changed and no teacher's old answer is valid for it.
 FIXABLE = ("tone_outside_rules", "emotion_outside_rules", "read_too_long",
-           "read_restates_line", "no_read")
+           "read_restates_line", "no_read", "offline", "unlabelled")
+# What `--only-failed` re-labels for the PRIMARY teacher: rows it answered but broke
+# the rules. Offline/unlabelled rows are missing answers; re-running `label` retries
+# those, and build can still use a fallback teacher if one already has a valid label.
+ONLY_FAILED = ("tone_outside_rules", "emotion_outside_rules", "read_too_long",
+               "read_restates_line", "no_read")
 
 
 def build(args: argparse.Namespace, out: Path) -> None:

@@ -31,7 +31,9 @@ python -m distill.pipeline status
 ```
 
 - **Resumable.** `generate` and `label` append. Ctrl+C is a clean stop, and re-running
-  the same command continues. `expand` and `build` are pure rewrites and safe to re-run.
+  the same command continues. A call that came back offline is retried, not treated as
+  done, and `build` may use a fallback teacher's valid label for it. `expand` and
+  `build` are pure rewrites and safe to re-run.
 - **Growing the set.** Raise `--calls` and re-run `generate`; the existing calls are
   kept. Then run `expand`, `label` (only the new rows are labelled) and `build`.
 - **Sizing.** The design doc's planning figure is 5-20k rows (§5.3). Under spec v2,

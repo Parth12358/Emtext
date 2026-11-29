@@ -10,6 +10,9 @@ suites as [Stage 0](small-interpreter-stage0.md). Neither suite contributed trai
 and voice sensitivity +79%, against v2's 81% and +49%. Words-only sarcasm did not move. A
 DeepSeek-only build ties it. See "v3, and the DeepSeek-only ablation" below.
 
+**Update, 2026-11-29:** v3-r2 (the data rebuilt from scratch, generator seed 1, with longer
+contexts) ties v3 on every measured metric, so v3 stays the default. See "v3-r2" below.
+
 **Verdict (v2): it clears the gate and beats `qwen3:14b` on the voice-driven metrics, at a
 quarter of the latency and ~1/8 of the VRAM.** Literal and low-confidence stay at 100%. It
 is still behind the 14B on sarcasm and passive aggression **when there is no voice hint**,
@@ -111,6 +114,62 @@ gaps that size are noise.
   listener sees is the emotion.
 - Neither moved a voice label on RAVDESS (0 of 280). On `tone_cases` the moves they did make
   were right: v3-ds 6 of 6, v3 13 of 14 over its two runs.
+
+## v3-r2: a from-scratch rebuild with longer contexts (2026-11-29)
+
+**v3-r2** rebuilds the spec-v3 data from scratch under a new name. v3's data and model are
+untouched. Same spec, prompt (`SYSTEM_PROMPT` sha256 `ddb52685...`) and training arguments,
+with two changes:
+
+- **New scenarios.** `generate --calls 1000 --seed 1` (v2/v3 used seed 0).
+- **Longer contexts.** `CONTEXT_LENGTHS` adds 5, 6 and 8 earlier lines (commit `e4bf72f`).
+  Most rows still have 0-2. The manifest records the mix: 0: 614, 1: 1162, 2: 1787,
+  3: 546, 4: 568, 5: 308, 6: 296, 8: 287 scenarios. Production `CONTEXT_LINES` is
+  unchanged.
+
+**Labels.** All 11,136 rows went to DeepSeek (thinking on), with 0 failed calls (12.0M input
+tokens, 9.9M of them cached, 1.8M output). qwen3:14b relabelled the 3,304 DeepSeek rows that
+broke the rules, and gemma3:12b the 2,063 that were still left.
+
+**Build.** 8,543 rows kept (8,124 train / 419 val), 6,528 distinct reads. Label sources:
+DeepSeek 7,192, 14B 930, gemma 421. Rejected: tone outside the rules 1,233, near duplicate
+470, read cap 333, emotion outside the rules 311, eval leak 240, read too long 6. Every cell
+kept 61-97% (teasing/congruent lowest, sincere_negative/congruent highest).
+
+**Training.** The longest row is 1,221 tokens (p99 1,164, median 1,071), so nothing hits
+`max_length` 1536. 8.7M tokens per epoch, 17.4M seen over 2 epochs. Train loss 0.483, final
+val loss 0.469, token accuracy 89.0% (v3: 0.461 and 89.3%). 5,980 s on the B580.
+
+| | v3 (default) | **v3-r2** |
+|---|---|---|
+| **tone_cases.jsonl, 34 x 3, two side-by-side runs** | | |
+| tone | 88% | 87-88% |
+| emotion | 94-97% | 94-96% |
+| mismatch pairs (no-valence) | 6/6 (2/2) | 6/6 (2/2) |
+| literal / low-confidence | 100 / 100 | 100 / 100 |
+| sarcasm / passive aggr. (tone) | 50 / 50 | 50 / 42-50 |
+| **RAVDESS, 280 clips** | | |
+| shown emotion | 89% | 89% |
+| tone | 90% | 90% |
+| voice sensitivity | +79% | +79% |
+| read, median | 0.15 s | 0.14 s |
+| **confidence (AUROC on emotion correct)** | | |
+| composite `confidence_score` | 0.782 | 0.784 |
+| `ser_confidence` / `voiced_s` | 0.783 / 0.621 | 0.783 / 0.621 |
+| `emotion_prob` / `tone_prob` | 0.514 / 0.520 | 0.579 / 0.480 |
+
+- **It clears every gate.** Literal and low-confidence stay at 100%, no-valence mismatch 2/2,
+  and tone and emotion stay within the run-to-run noise.
+- **It does not beat v3.** Two side-by-side runs put the 34-case gaps inside the noise.
+  RAVDESS is identical to the point. The four words-only sarcasm and passive-aggression
+  lines are still missed: new scenarios did not move them either.
+- **v3 stays the default.** A switch needs a measured gain, and the one thing v3-r2 changes,
+  longer contexts, is something neither suite exercises (tone_cases
+  has at most 1 earlier line, and pipeline_eval reads each clip with no context). `emtext-qwen3-0.6b:v3-r2` stays in Ollama for an A/B once there is a
+  long-context test set built from real conversations.
+- **Platt stays at identity.** `--fit` suggested A=0.204, B=0.827, but that fit covers all
+  280 rows. The Platt parameters apply only to ADJUSTED reads, and the student adjusted
+  0 of 280 (v3 also 0), so the ECE they would change cannot be measured here.
 
 ## Serving notes
 

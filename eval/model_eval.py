@@ -26,7 +26,10 @@ What it measures, and why each part is separate
     `mm-*` cases come in pairs with IDENTICAL text and opposite voice data. A
     model that ignores the voice field answers both halves the same way and
     scores 0 here no matter how good its overall accuracy looks. This is the
-    only metric that proves the voice signal is actually being used.
+    only metric that proves the voice signal is actually being used. The report
+    also splits out the pairs with no `valence`, which is the only hint shape the
+    default emotion2vec backend emits; the full count includes four pairs that
+    production can never construct.
 
   - **emotion accuracy** -- the headline the listener sees since 2026-09-22
     (the voice label, adjusted by the LLM), scored against `expect_emotion`.
@@ -163,12 +166,16 @@ async def run_model(model: str, cases: list[dict], runs: int) -> dict:
     return {"model": model, "results": results}
 
 
-def mismatch_score(results: list[dict]) -> tuple[int, int]:
+def mismatch_score(results: list[dict], valence_free: bool = False) -> tuple[int, int]:
     """How many identical-text voice pairs did the model actually distinguish?
 
     A pair counts only if BOTH halves land in their accepted sets. Getting one
     half right is not discrimination -- a model that always says "sarcastic"
     would score 50% on pairs by accident, and this returns 0 for it.
+
+    `valence_free` restricts the pairs to those whose voice data has no valence,
+    i.e. the shape the default emotion2vec backend actually emits. The other
+    pairs are still useful, but production cannot construct them.
     """
     by_id: dict[str, list[dict]] = defaultdict(list)
     for r in results:
@@ -181,6 +188,12 @@ def mismatch_score(results: list[dict]) -> tuple[int, int]:
         verdict[cid] = sum(r["ok"] for r in rows) > len(rows) / 2
 
     stems = {cid[:-1] for cid in verdict}
+    if valence_free:
+        stems = {
+            s for s in stems
+            if all(r.get("voice_valence") in (None, "")
+                   for r in by_id.get(f"{s}a", []) + by_id.get(f"{s}b", []))
+        }
     won = sum(
         1
         for s in sorted(stems)
@@ -304,6 +317,10 @@ def report(runs_data: list[dict], cases: list[dict], show_fails: bool) -> None:
         won, total = mismatch_score(data["results"])
         bar = "#" * won + "." * (total - won)
         print(f"  {data['model']:<14} {won}/{total} pairs  [{bar}]")
+        vf_won, vf_total = mismatch_score(data["results"], valence_free=True)
+        if vf_total:
+            print(f"  {'':<14} {vf_won}/{vf_total} no-valence "
+                  "(the shape the default SER backend emits)")
 
     print("\n" + "=" * 78)
     print("SPEED (per interpretation, wall clock)")

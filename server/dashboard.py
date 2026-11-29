@@ -524,7 +524,12 @@ async def select_asr(body: AsrSelectRequest,
     global _asr_task, _last_asr_op
     _require_token(token, x_auth_token)
     key = body.model
-    if key not in transcriber.CATALOG and not (key.startswith("whisper:") and len(key) > 8):
+    # Only catalogue keys over the wire. `spec_for()` still accepts
+    # `whisper:<anything>` for the startup WHISPER_MODEL back-compat, but a
+    # request body is attacker-controlled and must not reach faster-whisper or
+    # the log line raw. The current key is allowed so a config-selected custom
+    # Whisper can be re-selected without a restart.
+    if key not in transcriber.CATALOG and key != transcriber.current_key():
         raise HTTPException(status_code=400, detail="unknown ASR model key")
     async with _asr_lock:
         if _asr_task is not None and not _asr_task.done():

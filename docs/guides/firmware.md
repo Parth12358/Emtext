@@ -81,8 +81,8 @@ Arrows point down only. No cycles. Every box is a header/`.cpp` pair (except hea
 
 - **`config`** ✅ — owns the `Config` struct (**every tunable**: `nets[3]` + `netCount`, `serverHost`,
   `serverPath`, `token`, `chunkMs`, `energyFloor`, `idleTimeoutS` (silence+stationary before the sleep
-  grace), `graceS` (grace countdown), `standbyMaxS` (max time in low-power standby → full off; keep
-  < server 900 s), `lowBattPct`,
+  grace), `graceS` (grace countdown), `standbyMaxS` (max time in low-power standby → full off; default 570 so
+  idle + grace + standby = 880 s stays < the server's 900 s no-audio close), `lowBattPct`,
   `logLevel`, `devMode` (`set dev 1` keeps the screen awake **and disables auto-sleep** — lit from
   boot), and the setup-AP credentials `apSsid` / `apPass`) + NVS
   persistence + a serial console (`get` / `set <key> <val>` / `save` / `clear`). Load order:
@@ -99,7 +99,9 @@ Arrows point down only. No cycles. Every box is a header/`.cpp` pair (except hea
 - **`net`** ✅ — **the single network owner**, on a **FreeRTOS task pinned to core 0** so the
   blocking WiFi/TLS work never stalls the core-1 loop; frames cross to core 1 through a queue
   drained in `loop()`. *Done (4a–4d):* WiFi over the fallback list (+ scan diagnostic),
-  `setAutoReconnect(false)` + disconnect-before-retry, NTP (`configTzTime`), the logged state
+  `setAutoReconnect(false)` + disconnect-before-retry (only when Wi-Fi is actually down or the config
+  changed: a socket drop on a live link reconnects the socket alone, and a link lost in low-power
+  standby waits for the wake), NTP (`configTzTime`), the logged state
   machine (searching→connected→socket-connecting→ready), backoff 1→5 s, WebSocket connect to
   `/stream` via `transport`, token auth handshake, auth-reject halt (close-before-`ready` →
   `Halted`, auto-resumes on token change), TLS cert validation against the GTS bundle (AHC
@@ -118,7 +120,10 @@ Arrows point down only. No cycles. Every box is a header/`.cpp` pair (except hea
   backends, selected by `TRANSPORT_BACKEND_L2004` in `transport.h`; used only from the core-0
   task, so no thread-safety needed.
   - **`transport_l2004`** (Links2004 arduinoWebSockets) — **active.** `sendBIN` sends a full
-    2048 B chunk as **one** frame → real-time capable. Measured: the 5.1 synthetic burst
+    2048 B chunk as **one** frame → real-time capable. Inbound TEXT frames up to
+    `transport::RX_MAX` (2 KB; 8 slots in PSRAM); a longer one is logged and dropped whole. It was
+    512 B until fw 0.2.2, which silently dropped a `read` with a speaker label and several
+    confidence reasons (541 B measured). Measured: the 5.1 synthetic burst
     (~1.8 s of audio) sends in **~1.96 s**. Needs the net task at **32 KB** stack (its SSL path
     reaches mbedtls deeper than AHC; 16 KB overflowed → `LoadProhibited`). ⚠️ **On insecure TLS
     for now** (`L2004_INSECURE 1`, `beginSSL`): `beginSslWithCA` against the GTS bundle fails
@@ -142,8 +147,10 @@ Arrows point down only. No cycles. Every box is a header/`.cpp` pair (except hea
 
 - **`audio`** ✅ — owns the mic. Captures 16 kHz mono int16 in `chunkMs`-sized chunks via a
   4-buffer ring (lag-2, because `M5.Mic.record()` is a non-blocking enqueue). Computes
-  **DC-corrected AC RMS** + peak, gates at `config.energyFloor` with a **500 ms hangover**, and
-  emits gated chunks via `onChunk`. `AUDIO_ENERGY_SERIAL` build flag streams a live RMS/peak
+  **DC-corrected AC RMS** + peak, gates at `config.energyFloor` with an **800 ms hangover** (above the server's 650 ms
+  `END_SILENCE_MS`, so the server's own VAD closes the utterance), and emits gated chunks via
+  `onChunk`, led on each gate opening by a **~192 ms pre-roll** (the chunks just before it, so a
+  soft first syllable is not cut). `AUDIO_ENERGY_SERIAL` build flag streams a live RMS/peak
   meter. Mic `magnification` lowered to 4. Exposes `begin()`, `loop()`,
   `onChunk(cb)`, `energy()`, `voiced()`, `setPaused(bool)`. Deps: `M5.Mic`, config, logx.
 - **`controls`** ✅ — buttons + IMU → **semantic events**. Exposes `begin()`, `loop()`, the
@@ -335,8 +342,8 @@ are callbacks, an unfinished upper module is just an unwired callback, never a c
   lift-to-wake, the glance UX. Driven by fake data. Verify: buttons switch states, glance times
   out, rotate flips, pause shows the privacy screen.
 - **3 — mic + energy gate** ✅ `M5.Mic` 16 kHz, DC-corrected AC RMS + peak/clip, gate at
-  `energyFloor` + 500 ms hangover, `AUDIO_ENERGY_SERIAL` meter. Verify: RMS rises on speech,
-  gate holds ~500 ms, pause stops the mic.
+  `energyFloor` + hangover (500 ms then; 800 ms + pre-roll since fw 0.2.2), `AUDIO_ENERGY_SERIAL`
+  meter. Verify: RMS rises on speech, gate holds ~800 ms, pause stops the mic.
 - **4 — connectivity** ✅ `net` + `transport`. **4a ✅** WiFi (fallback list + scan diagnostic) +
   NTP + logged core-0 state machine; **4b ✅** TLS + `GET /health` (`200`, `body-ok=1`); **4c ✅**
   `transport` WebSocket to `/stream` + token auth → `ready` (dot green), backoff/reconnect +

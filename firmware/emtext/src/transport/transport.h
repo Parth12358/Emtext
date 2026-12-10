@@ -11,6 +11,12 @@
 // handshake AND the HTTP upgrade in one call. Backend selected at build time
 // (transport_ahc.cpp = ArduinoHttpClient; transport_l2004.cpp = Links2004, later).
 namespace transport {
+  // Largest inbound TEXT frame kept, terminator included. A `read` with a speaker label
+  // and several confidence reasons measured 541 B against the old 512 B buffers, so it was
+  // truncated, failed to parse and was dropped without a trace; a 15 s transcript, or one
+  // with \uXXXX escapes, can exceed it too. A longer frame is now logged and dropped whole.
+  constexpr size_t RX_MAX = 2048;
+
   bool   connect(const char* host, uint16_t port, const char* path);  // true on HTTP 101
   bool   sendText(const char* s);                                     // one TEXT frame
   bool   sendBin(const uint8_t* data, size_t n);                      // one BINARY frame (Stage 5)

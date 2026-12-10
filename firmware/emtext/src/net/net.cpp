@@ -184,15 +184,32 @@ namespace {
   }
 
   void task(void*) {
+    // Re-join Wi-Fi only when it is down or the config changed: a socket that drops on a
+    // live link (server restart, tunnel blip, idle close) used to re-run disconnect +
+    // association + DHCP + NTP, ~1.5-3 s on top of the TLS reconnect, against a 3 s audio
+    // ring. forceReconnect (a config change: maybe a new SSID) still re-joins.
+    bool needWifi = true;
     for (;;) {
       if (wantShutdown) shutdownAndPark();   // requested while idle/searching: close now, park
+      // Low-power standby (pausePing): if the link drops while asleep, do not spend a TLS
+      // handshake on a device nobody is using. Wait for the wake (or the power-off) instead.
+      if (pingPaused) {
+        LOG_INFO("net: link down in standby -- reconnecting on wake");
+        while (pingPaused && !wantShutdown) vTaskDelay(pdMS_TO_TICKS(250));
+        continue;
+      }
       applyPortal();
-      setState(net::State::Searching);
-      if (!connectWiFi()) { backoff(); continue; }
-      setState(net::State::Connected);
-      resetBackoff();
-
-      syncTime();
+      if (needWifi || WiFi.status() != WL_CONNECTED) {
+        setState(net::State::Searching);
+        if (!connectWiFi()) { backoff(); continue; }
+        setState(net::State::Connected);
+        resetBackoff();
+        syncTime();
+        needWifi = false;
+      } else {
+        setState(net::State::Connected);
+        LOG_INFO("net: wifi still up -- reconnecting the socket only");
+      }
 
       // 4c: open the WebSocket (TLS handshake happens inside connect), send the
       // token as the first TEXT frame, then pump inbound frames to core 1.
@@ -210,7 +227,7 @@ namespace {
       String   triedToken = cc.token;
       uint32_t openedAt   = millis();
       bool     gotReady   = false;
-      char     buf[512];
+      static char buf[transport::RX_MAX];   // static: 2 KB off this task's TLS-hungry stack
       uint32_t lastRx     = millis();
       uint32_t lastPing   = millis();
 
@@ -285,6 +302,7 @@ namespace {
       transport::close();
       resetPing();              // stale RTT must not linger on the status bar
       if (wantShutdown) shutdownAndPark();   // clean-close requested: park (don't reconnect)
+      if (forceReconnect) needWifi = true;    // config changed: re-join, the SSID may be new
       forceReconnect = false;   // consumed
 
       // Auth-reject inference: the AHC lib can't read the 1008 close code, so a
@@ -302,7 +320,10 @@ namespace {
 
       LOG_WARN("net: connection closed");
       setState(net::State::Searching);
-      backoff();
+      // A session that reached `ready` on a still-live link retries at once; anything else
+      // (auth trouble, a server that will not answer) keeps the backoff. A failing connect
+      // backs off on its own, so a dead server cannot make this spin.
+      if (!(gotReady && WiFi.status() == WL_CONNECTED && !needWifi)) backoff();
     }
   }
 }

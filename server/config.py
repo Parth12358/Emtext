@@ -97,8 +97,8 @@ FRAME_MS: int = _env_int("FRAME_MS", 30)  # analysis frame size for the VAD
 SPEECH_RMS: int = _env_int("SPEECH_RMS", 500)          # int16 RMS to count as speech
 END_SILENCE_MS: int = _env_int("END_SILENCE_MS", 650)  # trailing quiet that ends an utterance
 # A client that stops SENDING (its own energy gate closed) is silent too. The
-# pendant sends 500 ms of hangover then nothing, short of END_SILENCE_MS, so its
-# utterances never closed until the next speech or the 15 s cap. Once no frame
+# pendant sent 500 ms of hangover then nothing (fw <= 0.2.1; 800 ms since 0.2.2), short of
+# END_SILENCE_MS, so its utterances never closed until the next speech or the 15 s cap. Once no frame
 # has arrived for this long, the gap counts as trailing silence
 # (Segmenter.idle). Above normal frame jitter (frames are 20-100 ms); 0 = off.
 CLIENT_GAP_MS: int = _env_int("CLIENT_GAP_MS", 400)

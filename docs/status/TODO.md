@@ -112,9 +112,10 @@ arrived for `CLIENT_GAP_MS` (400, above normal frame jitter). Close reason `clie
 A simulated pendant (same gate, 64 ms chunks, real time) on two one-sentence logged clips:
 before, **no read until the next speech**; after, the read 0.6-0.8 s after the speech ended.
 
-Firmware follow-up (not done): `HANGOVER_MS` 500 < `END_SILENCE_MS` 650 is a mismatch worth
-fixing at the next firmware release (e.g. 900 ms), so the server's own VAD can close on real
-audio. With the server fix it is no longer what decides latency.
+Firmware follow-up, done in fw 0.2.2 (not yet measured on hardware): `HANGOVER_MS` 500 <
+`END_SILENCE_MS` 650 meant the server closed on the client gap (~900 ms after speech) instead of
+its own 650 ms. Now 800 ms, plus a ~192 ms client pre-roll so the gate's opening chunk is not
+the first audio the server gets.
 
 ### Streaming ASR, same day: live words and endpoint cuts
 

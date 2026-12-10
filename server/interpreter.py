@@ -20,6 +20,7 @@ import logging
 import math
 import re
 from collections import deque
+from collections.abc import Awaitable, Callable
 
 import httpx
 
@@ -422,6 +423,46 @@ def _emotion_dist(body: dict | None) -> dict[str, float] | None:
 _UNSAFE_RE = re.compile(r"</?\s*(?:utterance|context)\s*>", re.I)
 
 
+# Streamed reads (`interpret(on_partial=...)`): the schema fixes the key order
+# (emotion, tone, read), so the fields can be read off the half-built JSON as
+# the tokens arrive. A closed value only for emotion and tone; the read grows.
+_PARTIAL_FIELD = re.compile(r'"(emotion|tone)"\s*:\s*"([^"\\]*)"')
+_PARTIAL_READ = re.compile(r'"read"\s*:\s*"((?:[^"\\]|\\.)*)')
+
+
+def _partial_fields(text: str) -> dict:
+    """What a half-streamed reply already says: {"emotion", "tone", "read"}, each optional.
+
+    emotion and tone only once their value is closed and on-enum (after the same
+    synonym maps as the final parse); read as the text so far. A fragment that
+    ends inside an escape (`\\` or half a `\\u00e9`) is held back a token rather
+    than shown garbled. Never raises: a fragment it cannot read just says less.
+    """
+    out: dict = {}
+    for key, val in _PARTIAL_FIELD.findall(text):
+        val = val.lower().strip()
+        if key == "emotion":
+            val = _EMOTION_SYNONYMS.get(val, val)
+            if val in EMOTIONS:
+                out["emotion"] = val
+        else:
+            val = _TONE_SYNONYMS.get(val, val)
+            if val in TONES:
+                out["tone"] = val
+    m = _PARTIAL_READ.search(text)
+    if m:
+        # The regex already stops before a lone trailing backslash; a half-sent
+        # \uXXXX is cut here, so the text shown never shrinks mid-escape.
+        frag = re.sub(r"\\u[0-9a-fA-F]{0,3}$", "", m.group(1))
+        try:
+            read = json.loads('"' + frag + '"').strip()
+        except ValueError:
+            read = ""
+        if read:
+            out["read"] = read
+    return out
+
+
 def _fence(line: str) -> str:
     """Flatten one transcript line so it cannot escape its delimiter.
 
@@ -526,7 +567,8 @@ class Interpreter:
         return "\n".join(parts)
 
     async def interpret(self, transcript: str, voice: dict | None = None,
-                        who: str | None = None) -> dict:
+                        who: str | None = None,
+                        on_partial: Callable[[dict], Awaitable[None]] | None = None) -> dict:
         """Return {"emotion": ..., "tone": ..., "read": ...} for `transcript`.
 
         `emotion` is the headline: one of EMOTIONS, the voice label as
@@ -542,6 +584,15 @@ class Interpreter:
 
         `who` is the optional speaker-id label ("other" / "mixed"); "user" lines
         never reach this method -- main.py routes them to remember() instead.
+
+        `on_partial`, when given, streams the reply: it is awaited with
+        `_partial_fields()` each time those change (emotion first, then tone,
+        then the read word by word). The request is otherwise identical and the
+        returned dict is the same, logprobs included (the chunks carry them; the
+        probabilities match a non-streamed call to 4 decimals, measured
+        2026-12-09). A callback that raises is logged and ignored: a client
+        gone mid-read must not cost the read its log line. Without it nothing
+        streams, so the evals measure exactly what they always did.
 
         All three dimensions are passed when present. Dominance earned its
         place once the default backend stopped supplying valence: arousal +
@@ -589,14 +640,17 @@ class Interpreter:
             payload["top_logprobs"] = 5
 
         try:
-            resp = await self._client.post(
-                f"{config.OLLAMA_URL}/api/generate",
-                json=payload,
-                timeout=config.OLLAMA_TIMEOUT_S,
-            )
-            resp.raise_for_status()
-            # Ollama wraps the model output in {"response": "...json string..."}.
-            body = resp.json()
+            if on_partial is None:
+                resp = await self._client.post(
+                    f"{config.OLLAMA_URL}/api/generate",
+                    json=payload,
+                    timeout=config.OLLAMA_TIMEOUT_S,
+                )
+                resp.raise_for_status()
+                # Ollama wraps the model output in {"response": "...json string..."}.
+                body = resp.json()
+            else:
+                body = await self._stream(payload, on_partial)
             parsed = json.loads(body["response"])
             tone = str(parsed.get("tone", "neutral")).lower().strip()
             read = str(parsed.get("read", "")).strip()
@@ -625,7 +679,7 @@ class Interpreter:
                     "emotion_dist": _emotion_dist(body),
                     "tone_prob": _tone_prob(body), "context_near_full": near_full,
                     **stats}
-        except (httpx.HTTPError, json.JSONDecodeError, KeyError, ValueError):
+        except (httpx.HTTPError, json.JSONDecodeError, KeyError, ValueError, TypeError):
             # Unreachable Ollama, non-2xx, or malformed/garbage JSON all land
             # here. Degrade gracefully rather than dropping the utterance: the
             # voice label still ships as the emotion, unadjusted.
@@ -634,3 +688,45 @@ class Interpreter:
                     "emotion_voice": voice_label, "emotion_adjusted": False,
                     "emotion_prob": None, "tone_prob": None, "context_near_full": False,
                     **_ollama_stats(None)}
+
+    async def _stream(self, payload: dict,
+                      on_partial: Callable[[dict], Awaitable[None]]) -> dict:
+        """POST `payload` with stream on; return the body a non-streamed call would.
+
+        Ollama sends one JSON line per token, each with its own `logprobs`, and
+        a last `done` line with the timing counters. That last line plus the
+        joined text and logprobs is the non-streamed body, so everything after
+        this (parsing, `_tone_prob`, `_ollama_stats`) is unchanged. The response
+        is read to its end rather than left at `done`: an abandoned stream
+        closes the pooled connection, and a new one costs a reconnect.
+        """
+        text = ""
+        logprobs: list = []
+        last: dict | None = None
+        sent: dict = {}
+        async with self._client.stream(
+            "POST", f"{config.OLLAMA_URL}/api/generate",
+            json={**payload, "stream": True}, timeout=config.OLLAMA_TIMEOUT_S,
+        ) as resp:
+            resp.raise_for_status()
+            async for line in resp.aiter_lines():
+                if not line.strip():
+                    continue
+                chunk = json.loads(line)
+                if chunk.get("error"):
+                    raise ValueError(f"ollama: {chunk['error']}")
+                text += chunk.get("response") or ""
+                logprobs.extend(chunk.get("logprobs") or [])
+                if chunk.get("done"):
+                    last = chunk
+                    continue
+                fields = _partial_fields(text)
+                if fields and fields != sent:
+                    sent = fields
+                    try:
+                        await on_partial(fields)
+                    except Exception:  # noqa: BLE001 -- a dead client must not lose the read
+                        log.debug("read_partial callback failed", exc_info=True)
+        if last is None:
+            raise ValueError("ollama stream ended without a done line")
+        return {**last, "response": text, "logprobs": logprobs}

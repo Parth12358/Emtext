@@ -168,6 +168,11 @@
   }
   .read-text { font-weight: 600; color: var(--tone, var(--ink)); }
   .read .pending { color: var(--ink-3); font-weight: 400; font-style: italic; }
+  /* A streamed read still being written (read_partial): the emotion colour is
+     already right, the text is lighter until the final read frame lands. */
+  .read .streaming { opacity: .7; }
+  .top .opt { display: flex; gap: 6px; align-items: center; font-size: 12.5px; color: var(--ink-2);
+              cursor: pointer; user-select: none; }
   /* Confidence as weight. medium: quieter tint and type. low: the read is
      hidden behind the chip until clicked, then shown at medium weight. */
   .read.c-medium { background: color-mix(in srgb, var(--tone, var(--neutral)) 4%, var(--surface)); }
@@ -258,6 +263,9 @@
   </div>
   <div class="meter"><div id="level"></div></div>
   <span id="state" class="pill">idle</span>
+  <label class="opt" title="show the read while the interpreter writes it (read_partial frames); reconnects">
+    <input type="checkbox" id="stream-reads"> stream reads
+  </label>
   <nav>
     <a href="/" aria-current="page">app</a>
     <a href="/enroll.html" id="enrol-link" title="record your own voice so your lines are not interpreted">enrol voice</a>
@@ -314,7 +322,12 @@ if (_params.get("token")) {
 // any reverse proxy). The ESP32 firmware needs the same wss:// treatment.
 const WS_SCHEME = location.protocol === "https:" ? "wss:" : "ws:";
 // ?partial=1: also send live words while someone talks (server/streaming.py).
-const WS_URL = `${WS_SCHEME}//${location.host}/stream?partial=1`;
+// &read_stream=1: also send the read while it is written (read_partial frames),
+// from the "stream reads" switch, remembered in this browser only.
+const _STREAM_KEY = "emtext.streamReads";
+const streamReads = () => { try { return localStorage.getItem(_STREAM_KEY) === "1"; } catch { return false; } };
+const wsUrl = () => `${WS_SCHEME}//${location.host}/stream?partial=1` +
+  (streamReads() ? "&read_stream=1" : "");
 
 let ws = null;
 let capturing = false;      // is the mic actively streaming?
@@ -332,7 +345,7 @@ function setState(text) { el("state").textContent = text; }
 
 function connect() {
   clearTimeout(reconnectTimer);
-  ws = new WebSocket(WS_URL);
+  ws = new WebSocket(wsUrl());
   ws.binaryType = "arraybuffer";
 
   ws.onopen = () => {
@@ -348,6 +361,17 @@ function connect() {
     reconnectTimer = setTimeout(connect, 1500);
   };
   ws.onerror = () => ws && ws.close();
+}
+
+// The "stream reads" switch: remembered per browser, applied by reconnecting
+// (the server reads the choice from the websocket URL).
+{
+  const box = el("stream-reads");
+  box.checked = streamReads();
+  box.addEventListener("change", () => {
+    try { localStorage.setItem(_STREAM_KEY, box.checked ? "1" : "0"); } catch {}
+    if (ws) ws.close();          // onclose reconnects with the new URL
+  });
 }
 
 function handleMessage(msg) {
@@ -369,6 +393,9 @@ function handleMessage(msg) {
       break;
     case "partial":
       showPartial(msg.text);
+      break;
+    case "read_partial":
+      showReadPartial(msg.id, msg.emotion, msg.read);
       break;
     // Unknown types are ignored on purpose: the protocol is additive.
   }
@@ -482,6 +509,22 @@ function applyConfidence(node, confidence) {
   }
 }
 
+// A read still being written (read_partial, only with "stream reads" on). It
+// only fills the pending row: colour as soon as the emotion is known, then the
+// words as they come. The `read` frame that follows replaces all of it and is
+// the only one that applies confidence, so a low-confidence read shows here
+// briefly and is then hidden as usual.
+function showReadPartial(id, emotion, read) {
+  const node = entries.get(id);
+  const txt = node && node.querySelector(".read-text");
+  if (!txt || !(txt.classList.contains("pending") || txt.classList.contains("streaming"))) return;
+  if (emotion) node.className = `entry e-${emotion}`;
+  if (read) {
+    txt.classList.replace("pending", "streaming");
+    txt.textContent = read;
+  }
+}
+
 function addRead(id, tone, read, voice, speaker, confidence, emotion) {
   const node = entries.get(id);
   if (!node) return;
@@ -492,7 +535,7 @@ function addRead(id, tone, read, voice, speaker, confidence, emotion) {
   node.className = label ? `entry e-${label}` : `entry t-${tone}`;
   const txt = node.querySelector(".read-text");
   if (!txt) return;                             // a "you" entry has no read row
-  txt.classList.remove("pending");
+  txt.classList.remove("pending", "streaming");
   txt.textContent = read;
   const well = node.querySelector(".read");
   if (label) {

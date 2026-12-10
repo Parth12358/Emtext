@@ -581,8 +581,20 @@ async def _emit(
     metrics.record_speaker(label, spk_s)
     await _send(ws, {"type": "status", "state": "thinking"})
 
+    # Streamed reads (`/stream?read_stream=1`, opt-in per connection like
+    # `partial`): `read_partial` frames carry the emotion, tone and read as the
+    # interpreter writes them. Same id as this utterance, sent after its
+    # `utterance` frame and before its `read`, inside this task's turn, so they
+    # cannot overtake an earlier read. The `read` frame stays the final word:
+    # blend and confidence are applied only there, so a partial emotion can
+    # differ from the final one and a low-confidence read shows before it hides.
+    on_partial = None
+    if getattr(ws.state, "read_stream", False):
+        async def on_partial(fields: dict) -> None:
+            await _send(ws, {"type": "read_partial", "id": uid, **fields})
+
     llm_t0 = time.perf_counter()
-    result = await interpreter.interpret(transcript, voice, who=label)
+    result = await interpreter.interpret(transcript, voice, who=label, on_partial=on_partial)
     llm_s = time.perf_counter() - llm_t0
     if result.get("context_near_full"):
         # interpreter.py already logged it; count it so the dashboard shows it.
@@ -817,6 +829,8 @@ async def stream(ws: WebSocket) -> None:
     # in samples received on this connection (`abs_received`), which is the
     # timeline both the recognizer and the segmenter see.
     partials = ws.query_params.get("partial") in ("1", "true", "yes")
+    # Streamed reads, opt-in per connection for the same reason (see _emit).
+    ws.state.read_stream = ws.query_params.get("read_stream") in ("1", "true", "yes")
     live_asr = streaming.Live() if streaming.available() else None
     asr_q: asyncio.Queue[bytes] = asyncio.Queue()
     asr_queued = 0         # bytes in asr_q; bounded by STREAMING_QUEUE_MAX_BYTES

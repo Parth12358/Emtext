@@ -97,6 +97,10 @@ async def run(path: str, url: str, token: str, realtime: bool) -> int:
                             # ASCII separator on purpose: the Windows console
                             # defaults to cp1252 and mangles a middle dot.
                             print(f"       voice: {', '.join(bits)}")
+                elif kind == "read_partial":
+                    # Only on a `?read_stream=1` URL: the read as it is
+                    # written, then the `read` frame above replaces it.
+                    print(f"    .. [{msg['id']}] ({msg.get('emotion') or '?'}) {msg.get('read') or ''}")
                 elif kind == "ready":
                     print("ready")
 

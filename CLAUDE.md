@@ -229,6 +229,8 @@ three-line README stub pointing into `docs/`. New docs go under `docs/`, not nex
   speaker labels are rendered in `_build_prompt` **only when a label exists**, so with
   no profile enrolled the prompt is byte-identical to the measured one and
   `SYSTEM_PROMPT` is untouched. `remember()` adds a line without interpreting it.
+  `interpret(on_partial=...)` streams the same request (`read_partial` frames); without
+  the callback nothing streams, so the evals measure the unchanged non-streamed call.
   **Load-time Ollama options (`use_mmap`, `num_ctx`) come only from
   `interpreter.load_options()`**, and every request that can load or unload a model
   (interpreter, dashboard warm/evict, eval warm-ups) merges it in: Ollama reloads the
@@ -273,8 +275,10 @@ three-line README stub pointing into `docs/`. New docs go under `docs/`, not nex
   frame is a TEXT auth token (any value accepted when `AUTH_TOKEN` env is unset); then
   BINARY frames of raw PCM 16 kHz mono int16 LE. Server replies with the JSON frame types
   `ready` / `status` / `utterance` / `read` / `ping` / `pong` / `saved`, plus `vad` and
-  `vad_close` only on a `?vad=1` connection and `partial` (live words, no id, never read)
-  only on a `?partial=1` connection. Changing this means changing the firmware.
+  `vad_close` only on a `?vad=1` connection, `partial` (live words, no id, never read)
+  only on a `?partial=1` connection and `read_partial` (the read while the LLM writes it,
+  with the utterance's id, superseded by its `read`) only on a `?read_stream=1` connection.
+  Changing this means changing the firmware.
 - **Never block the websocket read loop.** Transcription, SER and speaker id run in a
   thread executor, `asyncio.gather`ed so they overlap rather than queue; each utterance
   is a fire-and-forget `asyncio` task so audio keeps flowing while thinking.

@@ -268,6 +268,7 @@ The server replies with TEXT JSON frames:
 {"type":"saved","id":2,"ok":true,"clip":"20260918T230722_1_eb19"}   // reply to a save
 {"type":"saved","id":2,"ok":false,"error":"no audio"}
 {"type":"partial","text":"Or is that too much trouble for"}   // only on /stream?partial=1
+{"type":"read_partial","id":1,"emotion":"happy","tone":"positive","read":"genuinely pleased"}   // only on /stream?read_stream=1
 ```
 
 `partial` is the live line: what is being said right now, from the streaming
@@ -276,6 +277,15 @@ while someone talks and emptied (`"text":""`) as each sentence is handed out as 
 `utterance`. It is opt-in per connection with `?partial=1` (the browser client asks;
 the pendant does not yet), never carries an `id`, and is never followed by a `read`:
 the `utterance` that replaces it is. A client may ignore it entirely.
+
+`read_partial` is the read while the interpreter writes it: the LLM call is streamed
+and a frame goes out each time a field changes (`emotion` at ~40 ms, then `tone`, then
+`read` word by word; the whole read is ~0.13 s on the 0.6B student). Opt-in per
+connection with `?read_stream=1` (the browser client's "stream reads" switch). It
+carries the utterance's `id`, comes after its `utterance` and before its `read`, and
+never overtakes an earlier read. The `read` frame is still the answer: blend and
+confidence are applied only there, so a partial `emotion` can differ from the final
+one, and a low-confidence read shows here before the client hides it.
 
 Two **client → server** TEXT frames are accepted between the PCM frames. Any
 other JSON type is ignored, never fatal -- the protocol is additive:

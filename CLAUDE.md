@@ -6,7 +6,7 @@ Guidance for Claude when working in this repo. Keep it current when conventions 
 
 **emtext** — a live conversation interpreter for a neurodivergent listener. A client
 streams mic audio over a websocket; the server segments it into utterances, transcribes
-each (Whisper, CPU), scores how the voice sounded (SER, CPU), decides whose voice it was
+each (Parakeet by default, Whisper selectable, CPU), scores how the voice sounded (SER, CPU), decides whose voice it was
 (speaker id, CPU), and reads the emotional subtext (local LLM via Ollama, GPU). The
 listener's own lines get no read. A hold on the pendant's button saves the moment as a
 clip for later review. A browser page is the test client; an **M5StickS3 pendant
@@ -29,6 +29,21 @@ three-line README stub pointing into `docs/`. New docs go under `docs/`, not nex
   built during `__init__`, which fails under transformers 5's meta-device init.
 - On Windows set `HF_HUB_DISABLE_SYMLINKS=1` before any first-time model download;
   without it the HF cache needs symlink privileges and fails with WinError 1314.
+- Windows 11 ships `System32\onnxruntime.dll` (1.17.1), and it wins over the one
+  bundled with sherpa-onnx, killing every sherpa ASR key with "requested API version
+  [28] is not available". `transcriber._pin_sherpa_onnxruntime()` loads the bundled
+  DLL by path first; keep it. `pipeline_eval`'s CPU worker writes its stderr to
+  `eval/results/_worker_<slug>.log` -- look there when it "failed to start".
+- Close GPU-heavy desktop apps before timing the 12B/14B: with ~2 GB of VRAM taken,
+  qwen3:14b spills into shared memory and reads in 4-6 s while `ollama ps` still
+  says "100% GPU" (`docs/reports/small-interpreter-stage0.md`).
+- With the monitor on the motherboard's AMD iGPU, Ollama's model runners can open the iGPU
+  instead of the B580: Vulkan's device order is not stable from one runner to the next, so
+  `ollama ps` still says "100% GPU" while a 0.6B read takes 2.2 s (0.2 s on the B580) and the
+  14B 22 s. A restart fixed one load, not the next. The fix is to hide the AMD Vulkan driver
+  from Ollama's process only: start it with `VK_LOADER_DRIVERS_DISABLE=*amd-vulkan*`
+  (`ollama serve`). The server log's `using device Vulkan0 (...)` line names the card actually
+  used (`docs/reports/small-interpreter-stage1.md`).
 - `server/ser.py` has two backends behind one `analyze()`: `emotion2vec` (default,
   via funasr, categorical only, 9 classes normalised to our 7, ~0.17s) and `meralion`
   (opt-in via `SER_MODEL`, has valence/arousal/dominance, ~2.7s flat).
@@ -89,28 +104,104 @@ three-line README stub pointing into `docs/`. New docs go under `docs/`, not nex
   the guard rails against over-reading tone into plain speech. The `mismatch`
   pairs (identical text, opposite voice) are the only check that the SER signal
   is actually being used; a model ignoring `voice` scores 0 there.
+- An audio-input LLM (Gemma 4 E4B, Voxtral Mini, Qwen2.5-Omni behind
+  `llama-server`) as a one-shot replacement for ASR+SER+LLM was measured on
+  2026-09-22 and **not adopted**: the models answer `neutral` on ~all RAVDESS
+  audio and follow a wrong transcript over the delivery. The harness was removed
+  with the decision; the verdict, method and tables are in
+  `docs/reports/audio-llm.md`. Do not re-open this without new evidence.
+
+## Branches, CI and releases (how work ships)
+
+- **`main` is the dev branch; `prod` is the release branch.** Commit and push day-to-day work
+  to `main`. Nothing runs on a `main` push (no server CI exists; the only assert test is
+  `python -m server.segmenter`, run it by hand). Never push straight to `prod`: ship by
+  opening a PR from `main` into `prod` and merging it (merge or fast-forward, not squash, so
+  `prod` stays identical to `main`). Open PRs via the compare link
+  `https://github.com/Parth12358/Emtext/compare/prod...main?quick_pull=1` when `gh` is absent.
+- **The one CI check** is `.github/workflows/firmware.yml`. On a PR into `prod` it compiles
+  `firmware/emtext` with `arduino-cli` (`m5stack:esp32:m5stack_sticks3`, no `secrets.h`) and
+  stops. It only triggers when the PR touches `firmware/**`, the three firmware docs
+  (`docs/guides/firmware.md`, `docs/design/firmware-*.md`), the workflow, the toolchain
+  action or `.github/scripts/stage_firmware.sh`; a server-only PR shows no check at all.
+  The check is not yet required by branch protection, so red does not block the merge.
+- **Merging into `prod` releases.** The same workflow, now with `PUBLISH` true, compiles with
+  exported binaries, runs `stage_firmware.sh`, force-pushes the public tree as one orphan
+  commit to `Parth12358/emtext-firmware` (authored as the shipping commit's author), and
+  creates the GitHub Release there with the merged/app/bootloader/partition images, a
+  source zip, `FLASHING.md`, `SHA256SUMS.txt` and notes listing the firmware commits since
+  the previous `prod` head.
+- **Release versioning is `firmware/VERSION`** (`X.Y.Z`). The release tag is
+  `fw-v<VERSION>`. Bump it on `main`, in the same PR as the change it describes, BEFORE
+  merging into `prod`: patch for fixes, minor for features, major for wire-protocol or
+  flashing changes. If a `prod` merge lands without a bump and `fw-v<VERSION>` already
+  exists on the public repo, the run still publishes, tagged `fw-v<VERSION>-<yyyymmdd>.<sha>`,
+  which is noise rather than an error; the next bump makes a clean tag again.
+- **Secrets and scope.** Publishing needs `FIRMWARE_MIRROR_TOKEN` (fine-grained PAT on the
+  public repo: Contents + Workflows read/write). Only firmware, its three docs,
+  `firmware/mirror/README.md`, `firmware/VERSION` and `firmware/LICENSE` (PolyForm
+  Noncommercial 1.0.0) ever reach the public repo; nothing under `server/` may be added to
+  the staging script. Never edit the mirror repo directly.
 
 ## Architecture & module boundaries (respect these)
 
 - `server/config.py` — every tunable, each overridable by an env var of the same name. New
   knobs go here, never hardcoded elsewhere.
+- `server/confidence.py` — **pure logic, zero I/O**, self-test in `__main__`. Turns the
+  signals the pipeline already has (the interpreter's first-token probability for its
+  tone from Ollama `logprobs`, ASR confidence from `transcriber.transcribe_scored`, SER
+  confidence, voiced seconds, speaker label, `mixed` tone, offline) into
+  `{"score","level","reasons"}`. Base = Platt-scaled tone probability; each weak input
+  multiplies by `CONFIDENCE_PENALTY` and adds a listener-facing reason. It never changes
+  what the LLM sees, so `SYSTEM_PROMPT` and the eval baselines are untouched. The
+  thresholds and Platt parameters come from `python -m eval.confidence_eval`, never
+  from hand-tuning; verbalised "I am 80% sure" was rejected on the literature (small
+  models are badly overconfident).
 - `server/segmenter.py` — **pure logic, zero I/O.** Energy-based VAD state machine: PCM
   bytes in → float32 utterances out. The speech threshold is **noise-floor-relative**:
   `clamp(noise_floor * NOISE_MARGIN, SPEECH_RMS_MIN, SPEECH_RMS)`, with the floor learned
   only from non-speech frames (falls fast, rises slowly). `SPEECH_RMS` is the ceiling, not
   the threshold; `VAD_ADAPTIVE=0` restores the constant. Must stay importable and
-  testable without network, files, or async. Keep the `__main__` self-test (five cases)
-  passing.
+  testable without network, files, or async. Keep the `__main__` self-test (seven cases)
+  passing. `idle(gap_ms)` closes on a CLIENT-side gap (the pendant stops sending when its own
+  gate closes; `main.py` gap_watch, `CLIENT_GAP_MS`). `peek()` / `consume()` exist for the live sentence split: they read and trim the
+  open utterance from the front and never change when it closes.
+- `server/sentences.py` — **pure logic, zero I/O**, self-test in `__main__`. After ASR, cuts
+  a multi-sentence utterance at sentence ends using the transducer's per-token timestamps
+  (`transcriber.transcribe_timed`); `main.py` then gives each piece its own SER, read and
+  wire id (`new_id()`; no protocol change). Pieces under `SPLIT_MIN_S` / `SPLIT_MIN_WORDS`
+  merge into a neighbour. It never cuts inside a sentence (half a sentence is a worse input
+  than a long one; docs/status/TODO.md). Speaker id is re-run per piece only when the whole
+  utterance was `mixed`. Whisper has no token timings, so it never splits.
+  `SENTENCE_SPLIT=0` restores one read per utterance. **Live split** (`LIVE_SPLIT`, `main.py`
+  `live_split`): while an utterance is still open it is re-transcribed every
+  `LIVE_SPLIT_EVERY_S`; each finished sentence (a later one has started, or the ASR heard
+  `LIVE_SPLIT_PAUSE_S` of nothing after its full stop) goes out at once and is consumed from
+  the segmenter. A stale result (the utterance closed during ASR, `utterance_seq` changed) is
+  dropped. Every task takes a `_Turns` ticket in audio order and waits for it before
+  sending, so reads never overtake each other; live tasks are not counted against
+  `MAX_INFLIGHT_UTTERANCES`.
+- `server/streaming.py` — a SECOND, streaming recognizer (Nemotron Speech Streaming 0.6B,
+  160 ms, int8, sherpa-onnx; CPU, RTF ~0.31 on 2 threads, ~0.6 GB) for live words and
+  sentence endpoints. **Never the text the interpreter reads**: that stays Parakeet, so the
+  evals hold. `main.py` feeds it every frame from a per-connection worker (`stream_worker`),
+  sends `partial` frames, and on an endpoint forces the live split -- cutting at the
+  endpoint's last token, never at the end of the audio received so far (cutting into the
+  next sentence's first word made Parakeet drop the phrase after it). Loads in the
+  background at startup, never raises; missing model = feature off, server unchanged.
 - `server/transcriber.py` — speech-to-text behind one `transcribe(audio) -> str`. A
   **catalogue** of backends (`whisper:<name>` via faster-whisper; `parakeet:v2/v3`,
   `moonshine:tiny/base`, `sensevoice:small` via sherpa-onnx, int8 files under
   `models/asr/`), exactly **one resident** at a time, swapped behind the function by
   `select(key)` (blocking, executor) so `main.py`'s bound `transcribe` keeps working.
+  Default `parakeet:v3` (multilingual; an explicit `WHISPER_MODEL` still wins).
   Import loads `config.ASR_MODEL` synchronously and raises on failure, as before; a
   later switch that fails keeps the old model and reports in `status()`. Only catalogue
   keys are ever accepted from the wire. `build(key)` makes a backend without installing
   it (what `eval/asr_eval.py` uses). Blocking CPU call — callers must run it off the
-  event loop. Re-run `python -m eval.asr_eval` after adding a backend.
+  event loop. Re-run `python -m eval.asr_eval` after adding a backend; with
+  `--dir <folder>` it scores a `server.translog --export` set of real speech instead
+  of the synthetic SAPI lines.
 - `server/ser.py` — speech emotion recognition (emotion2vec by default, MERaLiON
   opt-in). Model loaded **once** at import, on CPU. The rest of the codebase knows
   only `ser.analyze()` and `ser.available()` — swapping the model must not touch any
@@ -138,7 +229,20 @@ three-line README stub pointing into `docs/`. New docs go under `docs/`, not nex
   speaker labels are rendered in `_build_prompt` **only when a label exists**, so with
   no profile enrolled the prompt is byte-identical to the measured one and
   `SYSTEM_PROMPT` is untouched. `remember()` adds a line without interpreting it.
+  `interpret(on_partial=...)` streams the same request (`read_partial` frames); without
+  the callback nothing streams, so the evals measure the unchanged non-streamed call.
+  **Load-time Ollama options (`use_mmap`, `num_ctx`) come only from
+  `interpreter.load_options()`**, and every request that can load or unload a model
+  (interpreter, dashboard warm/evict, eval warm-ups) merges it in: Ollama reloads the
+  runner whenever two callers disagree, which reads as "slow model". `use_mmap` is off
+  because on Windows the mmap loader keeps the whole GGUF resident in host RAM (8.6 GB
+  for qwen3:14b; `docs/reports/server-resources.md`).
 - `server/main.py` — FastAPI app + `/stream` websocket. **Wiring only, no signal logic.**
+- `server/translog.py` — the transcript log: one JSON line per utterance
+  (`logs/transcripts/<day>.jsonl`: transcript, `asr_model`, tone, read, speaker,
+  voice, timings) plus the utterance WAV under `audio/` with a rolling cap. Same
+  contract as `clips.py`: blocking file I/O, run in the executor, **never raises**,
+  only this module knows the layout. `--stats` and `--export DIR` in its `__main__`.
 - `server/clips.py` — "save this moment" (hold-to-record on the pendant). `Recent`
   is a per-connection ring of the last few utterances keyed by the wire `id`
   (bounded by count AND age, dropped with the connection); `save()` takes the
@@ -146,6 +250,20 @@ three-line README stub pointing into `docs/`. New docs go under `docs/`, not nex
   under `CLIPS_DIR`. Only this module knows the file layout -- `main.py` calls
   `Recent`/`save`, `dashboard.py` calls the list/lookup/delete helpers. Never
   raises: a failed save is `{"type":"saved","ok":false,"error":...}` on the wire.
+- `distill/` — the teacher-student dataset for a small interpreter adapter
+  (`docs/guides/distill.md`). Not imported by the server. `spec.py` is the versioned rule
+  table (categories, voice variants, and the outcome SYSTEM_PROMPT's own rules predict;
+  self-test `python -m distill.spec`). Bump `SPEC_VERSION` when it changes. `voice.py`
+  samples hints through `ser._expected()` and the real anchors, never hand-typed numbers.
+  `pipeline.py` renders inputs with `Interpreter._build_prompt` and labels through
+  `Interpreter.interpret`, so the data is production's prompt byte for byte. Keep it that
+  way rather than re-implementing the prompt. Output goes to `data/distill/` (gitignored).
+  Rows near an eval transcript are rejected at build, so the eval suites stay held out.
+  `label --api deepseek` sends the weak cells to a hosted teacher; its key comes from the
+  environment only and must never be written to a file, a log or a commit.
+  `distill/train.py` fine-tunes the student and runs ONLY in `.venv-train` (torch +xpu),
+  never the server's `.venv`. Stop the server and evict Ollama before training: the B580
+  is shared.
 - `server/static/index.html` — single-file browser client. **No build step, no external
   CDNs/fonts.** Uses AudioWorklet (not MediaRecorder) and downsamples to 16 kHz in JS.
   The same single-file, no-CDN rule covers `dashboard.html`, `remote.html` and
@@ -157,7 +275,10 @@ three-line README stub pointing into `docs/`. New docs go under `docs/`, not nex
   frame is a TEXT auth token (any value accepted when `AUTH_TOKEN` env is unset); then
   BINARY frames of raw PCM 16 kHz mono int16 LE. Server replies with the JSON frame types
   `ready` / `status` / `utterance` / `read` / `ping` / `pong` / `saved`, plus `vad` and
-  `vad_close` only on a `?vad=1` connection. Changing this means changing the firmware.
+  `vad_close` only on a `?vad=1` connection, `partial` (live words, no id, never read)
+  only on a `?partial=1` connection and `read_partial` (the read while the LLM writes it,
+  with the utterance's id, superseded by its `read`) only on a `?read_stream=1` connection.
+  Changing this means changing the firmware.
 - **Never block the websocket read loop.** Transcription, SER and speaker id run in a
   thread executor, `asyncio.gather`ed so they overlap rather than queue; each utterance
   is a fire-and-forget `asyncio` task so audio keeps flowing while thinking.
@@ -167,11 +288,27 @@ three-line README stub pointing into `docs/`. New docs go under `docs/`, not nex
   optional and omitted when SER has nothing; clients must be able to ignore it. Likewise
   the `speaker` object (`{"label","score"}`) on `utterance` and `read`, present only once
   a voice is enrolled -- and a `user` utterance gets **no `read` frame at all**, so a
-  client must never block waiting for one.
+  client must never block waiting for one. Likewise `confidence`
+  (`{"score","level","reasons"}`) on `read`, always sent by this server: `high` renders
+  as normal, `medium` de-emphasised, `low` suppressed behind a "not sure" marker
+  (browser) or drawn faint (pendant, fw 0.1.2+). The server never withholds a read on
+  confidence; suppression is the client's decision so logs and evals keep the record.
   The only client->server TEXT frames after auth are `{"type":"ping"}` and
   `{"type":"save","from":a,"to":b}` (an inclusive id range bundled into one clip,
   answered by `saved`; the older `{"id":n}` form still works as `from == to`);
   anything else is ignored, never fatal.
+- **The headline emotion is the SER's, adjusted by the interpreter** (since
+  2026-09-22). The `read` frame's `emotion` object (`{"label","voice","adjusted"}`)
+  uses `ser.EMOTIONS` (neutral/happy/sad/angry/fearful/disgusted/surprised); the
+  LLM's schema requires an `emotion` in that enum and the prompt tells it to START
+  from the voice label and move only when the words make it untenable. Interpreter
+  offline = the voice label untouched; SER off = words alone. `tone` stays on the
+  wire for `sarcastic`/`mixed` and for older clients, and the firmware (0.2.0+)
+  colours the heart by `emotion.label`, falling back to `tone`. Measured on 280
+  RAVDESS clips: SER alone 89%, shown emotion 88% -- the adjustment is roughly
+  neutral there because the words are neutral by construction; the case for it is
+  real speech, where the words carry information. Do not make the LLM the primary
+  source again without re-measuring.
 - **Interpreter prompt**'s `voice sounded like: X` slot is now filled by `ser.py`.
   The prompt must keep explaining the words-vs-voice **mismatch** rule in both forms:
   on valence (positive words + low valence = sarcasm/masking; negative words + high
@@ -202,6 +339,19 @@ three-line README stub pointing into `docs/`. New docs go under `docs/`, not nex
   utterances, and PCM deflates ~21:1, so ~1.6 KB on the wire bought a full
   Whisper+SER+LLM job. A conforming client never approaches any of them, so the
   ESP32 contract is unaffected — but don't "simplify" them away.
+- The **transcript log** (`server/translog.py`) is the second retention path and
+  the one the brief did NOT ask for, so it is **off by default, field by field**:
+  the dashboard's "Transcript log" card has a master switch plus `audio`,
+  `transcript`, `result`, `voice`, `speaker`, `timing` checkboxes
+  (`GET/POST /api/translog`), runtime only, not persisted -- a restart returns to
+  `TRANSCRIPT_LOG_ENABLED` / `TRANSCRIPT_LOG_FIELDS`. Rows go to
+  `logs/transcripts/<day>.jsonl`; with `audio` on, the WAV goes beside it under a
+  rolling cap (`TRANSCRIPT_LOG_MAX_AUDIO`, oldest evicted). Its purpose is scoring ASR
+  on this mic and room: `python -m server.translog --export DIR` writes an
+  `experiments/asr/`-shaped set (needs `audio` + `transcript` logged) whose `.txt`
+  drafts must be corrected by ear before `eval.asr_eval --dir` trusts them. `logs/`
+  is gitignored. Never raises, fire-and-forget from `main.py`, never on the read's
+  latency path.
 - Clips are the one sanctioned retention of third-party audio: explicit
   user action, visible confirmation, one clip (a bounded id range) per save. `CLIPS_MAX_FILES`
   is load-bearing (a hostile client through the tunnel could otherwise fill
@@ -248,11 +398,28 @@ three-line README stub pointing into `docs/`. New docs go under `docs/`, not nex
   wiring. All routes are token-gated on the SAME rule as `/stream` (enforced only
   when `AUTH_TOKEN` is set), so there is one auth rule in the project, not two.
 - GPU stats come from Windows per-engine perf counters (vendor-neutral; there is
-  no `nvidia-smi` for an Arc). A query costs ~2.6s, so it is polled on a daemon
-  thread and served from cache -- never query it in a request handler.
+  no `nvidia-smi` for an Arc). A query costs ~2.8s and a PowerShell launch, so it is
+  polled on a daemon thread and served from cache -- never query it in a request
+  handler. The poller runs only while `/api/stats` has been called in the last 60 s
+  (`metrics.gpu_wanted()`); polling unconditionally cost ~2.4 CPU-hours a day.
 - `POST /api/model` switches the interpreter live and deliberately does NOT
   persist. It works because `Interpreter` reads `config.OLLAMA_MODEL` at call
   time; keep that property.
+- `POST /api/tuning` (`server/tuning.py`) is the same mechanism for the "Emotion weights"
+  card: it sets whitelisted, clamped `config` attributes that their users read at call time
+  (`EMOTION_BLEND` in `server/blend.py`, `SER_MIN_CONFIDENCE`, the per-signal `CONF_PEN_*`
+  and `CONFIDENCE_HIGH/LOW/MIN_VOICE_S` in `confidence.py`, the `SPLIT_*` knobs). Not
+  persisted; the defaults reproduce the measured behaviour exactly, so the evals and
+  baselines hold. Keep every tuned value read at call time, never cached at import. Changed
+  knobs are stamped on each transcript-log line (`tuning`). `blend.py` is pure, with a
+  self-test; at `EMOTION_BLEND` 1.0 it does nothing.
+- `POST /api/prompt` (`server/prompt_store.py`) overrides the interpreter's system prompt from
+  the dashboard's "Interpreter prompt" card. Unlike every other switch it **is persisted**
+  (`PROMPT_OVERRIDE_PATH`, under gitignored `models/`, last 10 versions), because keeping an
+  edited prompt is the point. `SYSTEM_PROMPT` itself is never modified and stays the measured
+  baseline: only `main.py` calls `prompt_store.load()`, so `eval/` and `distill/` always run the
+  built-in prompt. The interpreter reads `prompt_store.override()` at call time; reads under an
+  override carry its short hash as `prompt` on the transcript-log line.
 - Utterance tasks are fire-and-forget, so `_log_task_error` is attached as a done
   callback. Without it a raising task is completely silent and presents as "no
   transcript ever appears" -- keep it.

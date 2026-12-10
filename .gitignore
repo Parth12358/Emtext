@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 .venv/
+.venv-train/
 experiments/*.wav
 experiments/prosody/
 experiments/asr/
@@ -17,6 +18,8 @@ eval/results/_cache_*.jsonl
 # live progress, meaningless once a run ends
 eval/results/*_status.json
 eval/results/*_status.tmp
+# pipeline_eval CPU worker stderr, rewritten every run
+eval/results/_worker_*.log
 # throwaway smoke-test output, mixed seeds
 eval/results/demo*
 # older ad-hoc outputs at eval/ root
@@ -56,3 +59,6 @@ experiments/spk/
 
 # arduino-cli --export-binaries output (CI and local compile checks)
 firmware/emtext/build/
+
+# Transcript log: every utterance the server heard, text + audio (server/translog.py). Never commit.
+logs/

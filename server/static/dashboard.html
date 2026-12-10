@@ -4,6 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <title>emtext — dashboard</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%23f6f3ee'/%3E%3Cstop offset='1' stop-color='%23dcd6cc'/%3E%3C/linearGradient%3E%3C/defs%3E%3Ccircle cx='32' cy='32' r='30' fill='url(%23g)'/%3E%3Ccircle cx='32' cy='32' r='30' fill='none' stroke='%23c9c2b6' stroke-width='1.5'/%3E%3Cpath d='M12 32h7l4-10 5 20 5-24 5 18 4-8 4 4h6' fill='none' stroke='%234d52c2' stroke-width='4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
 <style>
   /* ---------------------------------------------------------------------
      Shared emtext look (soft-UI / neumorphism). Copied verbatim into
@@ -30,6 +31,16 @@
     --neutral: #857d73;
     --sarcastic: #7d55c9;
     --mixed: #c4861a;
+    /* Emotion palette: the seven labels the voice model produces, which are
+       the headline since 2026-09-22 (the tone palette above stays for the
+       secondary chip and for older servers that send no `emotion`). */
+    --e-neutral: var(--neutral);
+    --e-happy: #d19a00;
+    --e-sad: #3b7bd4;
+    --e-angry: #d4433a;
+    --e-fearful: #2a9d96;
+    --e-disgusted: #5f9e3a;
+    --e-surprised: #e0772a;
     --r-lg: 22px; --r: 14px; --r-sm: 10px;
     --raise: 7px 7px 14px var(--sh-dark), -7px -7px 14px var(--sh-light);
     --raise-sm: 3px 3px 7px var(--sh-dark), -3px -3px 7px var(--sh-light);
@@ -152,6 +163,9 @@
   .model + .model { border-top: 1px solid color-mix(in srgb, var(--sh-dark) 55%, transparent); }
   .model .name { flex: 1 1 150px; font-family: var(--mono); font-size: 13px; }
   .model .meta { color: var(--ink-2); font-size: 12px; flex: 1 1 200px; }
+  /* The note gets its own full-width line under the name, so it wraps instead of
+     squeezing the buttons. */
+  .model .meta.note { flex-basis: 100%; order: 1; font-style: italic; }
   .model button { min-height: 36px; padding: 0 14px; font-size: 13px; }
   .badge { font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 999px; color: var(--ink-2); box-shadow: var(--press-sm); }
   .badge.sel { background: var(--accent); color: var(--accent-ink); box-shadow: var(--raise-sm); }
@@ -175,6 +189,13 @@
   .t-neutral   { --tone: var(--neutral); }
   .t-sarcastic { --tone: var(--sarcastic); }
   .t-mixed     { --tone: var(--mixed); }
+  .e-neutral   { --tone: var(--e-neutral); }
+  .e-happy     { --tone: var(--e-happy); }
+  .e-sad       { --tone: var(--e-sad); }
+  .e-angry     { --tone: var(--e-angry); }
+  .e-fearful   { --tone: var(--e-fearful); }
+  .e-disgusted { --tone: var(--e-disgusted); }
+  .e-surprised { --tone: var(--e-surprised); }
   .t-neutral .rd { color: var(--ink); }
   .clip { display: flex; gap: 12px; align-items: flex-start; flex-wrap: wrap; }
   .clip .body { flex: 1 1 260px; min-width: 0; }
@@ -182,6 +203,49 @@
   .clip button { min-height: 34px; padding: 0 12px; font-size: 12.5px; }
   audio { width: 100%; margin-top: 12px; border-radius: 999px; }
   .note { font-size: 12px; color: var(--ink-2); margin-top: 12px; line-height: 1.5; }
+
+  /* Transcript log switches: a master switch, then one pressed well per field. */
+  .translog { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+  .translog .switch { font-size: 14px; display: inline-flex; align-items: center; gap: 8px;
+    padding: 8px 14px; border-radius: 999px; box-shadow: var(--raise-sm); cursor: pointer; }
+  .translog .fields { display: flex; gap: 8px; flex-wrap: wrap; }
+  .translog .chk { font-size: 13px; color: var(--ink-2); display: inline-flex; align-items: center;
+    gap: 6px; padding: 6px 12px; border-radius: 999px; box-shadow: var(--press-sm); cursor: pointer; }
+  .translog .chk:has(input:checked) { color: var(--ink); box-shadow: var(--raise-sm); }
+  .translog .chk:has(input:disabled) { opacity: .5; cursor: default; }
+  .translog input[type="checkbox"] { accent-color: var(--accent); margin: 0; }
+  .translog .stat { font-size: 12.5px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+  /* Emotion weights: one row per knob, grouped by pipeline stage. */
+  .tuning { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 18px; }
+  .tuning h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em;
+               color: var(--ink-2); margin: 0 0 6px; }
+  .tuning .knob { display: grid; grid-template-columns: 1fr 120px 46px; align-items: center;
+                  gap: 8px; font-size: 13px; padding: 3px 0; }
+  .tuning .knob.changed .lab { color: var(--accent); font-weight: 600; }
+  .tuning .knob .val { font-variant-numeric: tabular-nums; text-align: right; }
+  .tuning input[type="range"] { width: 100%; accent-color: var(--accent); }
+  .tuning input[type="checkbox"] { accent-color: var(--accent); justify-self: start; }
+  .tuning-bar { display: flex; gap: 12px; align-items: center; margin-top: 10px; }
+  .presets { display: grid; gap: 8px; margin-bottom: 14px; }
+  .presets .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .presets .row > b { font-size: 12px; text-transform: uppercase; letter-spacing: .06em;
+                      color: var(--ink-2); min-width: 64px; }
+  .presets button { font-size: 13px; padding: 5px 11px; }
+  .presets .pnote { font-size: 12.5px; color: var(--ink-2); min-height: 1.2em; }
+  .tuning-bar .stat { font-size: 12.5px; color: var(--ink-2); }
+  .prompt textarea {
+    font: 12.5px/1.5 ui-monospace, Consolas, monospace; color: var(--ink);
+    background: var(--surface); border: 0; border-radius: var(--r); box-shadow: var(--press);
+    width: 100%; min-height: 320px; padding: 12px 14px; resize: vertical; box-sizing: border-box;
+  }
+  .prompt textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+  .prompt .bar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
+  .prompt .bar button { font-size: 13px; min-height: 36px; padding: 0 14px; }
+  .prompt select { font: inherit; font-size: 13px; color: var(--ink); background: var(--surface);
+                   border: 0; border-radius: var(--r); box-shadow: var(--raise-sm);
+                   min-height: 36px; padding: 0 10px; }
+  .prompt .stat { font-size: 12.5px; color: var(--ink-2); }
+  .prompt .stat.custom { color: var(--accent); font-weight: 600; }
 </style>
 </head>
 <body>
@@ -266,12 +330,16 @@
   </div>
 
   <div class="card">
+    <h2>Emotion shown</h2>
+    <div id="shown"><div class="empty">no reads yet</div></div>
     <h2>Tone distribution</h2>
     <div id="tones"><div class="empty">no utterances yet</div></div>
     <h2>Voice emotion</h2>
     <div id="emotions"><div class="empty">no utterances yet</div></div>
     <h2>Who spoke</h2>
     <div id="speakers"><div class="empty">no utterances yet</div></div>
+    <h2>Confidence of reads <span class="badge" id="confidence-mean"></span></h2>
+    <div id="confidence"><div class="empty">no reads yet</div></div>
   </div>
 
   <div class="card wide">
@@ -287,6 +355,65 @@
   <div class="card wide">
     <h2>Recent utterances</h2>
     <div id="recent"><div class="empty">nothing yet — talk to the app and it appears here</div></div>
+  </div>
+
+  <div class="card wide">
+    <h2>Transcript log</h2>
+    <div class="translog">
+      <label class="switch"><input type="checkbox" id="tl-enabled"> <b>Keep a log</b></label>
+      <div class="fields" id="tl-fields"></div>
+      <span class="stat" id="tl-stat"></span>
+    </div>
+    <div class="note">
+      Records each utterance the server handles to <code>logs/transcripts/</code>,
+      one JSON line per utterance plus, with <b>audio</b> ticked, its WAV. Everything
+      is off by default because the audio is other people's speech; tick only what
+      you need. Changes apply at once and are <b>not persisted</b> — a restart returns
+      to <code>TRANSCRIPT_LOG_ENABLED</code> / <code>TRANSCRIPT_LOG_FIELDS</code>. The
+      WAV store is a rolling cap (<code>TRANSCRIPT_LOG_MAX_AUDIO</code>). Export for
+      ASR scoring with <code>python -m server.translog --export DIR</code>.
+    </div>
+  </div>
+
+  <div class="card wide">
+    <h2>Emotion weights</h2>
+    <div class="presets" id="presets"></div>
+    <div class="tuning" id="tuning"><div class="empty">loading…</div></div>
+    <div class="tuning-bar">
+      <button id="tuning-reset">Reset to defaults</button>
+      <span class="stat" id="tuning-stat"></span>
+    </div>
+    <div class="note">
+      How each stage weighs in on the emotion a listener sees. Applies to the next
+      read; <b>not persisted</b>, so a restart returns to the measured defaults
+      (blend 1, every penalty 0.7). Penalties multiply the confidence score
+      (1 = ignore that signal); the score's level picks bold, normal, or faint/"not
+      sure". The blend is near a switch, not a smooth dial: the interpreter is
+      almost always ~97% sure, so it decides how confident the voice must be to keep
+      its label. Changed knobs are stamped on each transcript-log line.
+    </div>
+  </div>
+
+  <div class="card wide prompt">
+    <h2>Interpreter prompt <span class="badge" id="prompt-badge"></span></h2>
+    <textarea id="prompt-text" spellcheck="false" aria-label="Interpreter system prompt"></textarea>
+    <div class="bar">
+      <button class="primary" id="prompt-save">Save</button>
+      <button id="prompt-revert">Discard edits</button>
+      <button id="prompt-builtin">Use built-in</button>
+      <select id="prompt-history" aria-label="Load a saved version"></select>
+      <span class="stat" id="prompt-stat"></span>
+    </div>
+    <div class="note">
+      The system prompt sent with every read. <b>Save</b> applies to the next read on
+      every connection and <b>is persisted</b> (unlike the cards above) to
+      <code id="prompt-path">models/interpreter_prompt.json</code>, so it survives a
+      restart. <b>Use built-in</b> goes back to the measured prompt; saved versions stay
+      in the list. The evals always use the built-in prompt, and the v2/v3 students were
+      trained on it, so a small model may follow edits loosely. Keep the JSON reply
+      shape (emotion, tone, read): the output schema still enforces it. Reads made under
+      a custom prompt carry its hash in the transcript log.
+    </div>
   </div>
 
   <div class="card wide">
@@ -564,6 +691,11 @@ function render(d) {
       : c.speaker_ready ? `enrolled (${c.speaker_enrolled} sentences)`
       : `NOT ENROLLED (${c.speaker_enrolled}/${c.speaker_min_enroll}) — /enroll.html`,
       !c.speaker_available ? "warn" : c.speaker_ready ? "ok" : "warn"],
+    // Retention is the thing to be honest about on this panel.
+    ["transcript log", !c.transcript_log || !c.transcript_log.active ? "off"
+      : Object.entries(c.transcript_log.fields).filter(([, on]) => on).map(([k]) => k).join(", ") +
+        ` · ${c.transcript_log.audio_files}/${c.transcript_log.max_audio} wavs`,
+      c.transcript_log && c.transcript_log.active && c.transcript_log.fields.audio ? "warn" : ""],
     ["SPEECH_RMS", String(c.speech_rms)],
     ["END_SILENCE_MS", String(c.end_silence_ms)],
     ["auth", c.auth_enabled ? "enabled" : "OPEN — do not tunnel",
@@ -573,10 +705,16 @@ function render(d) {
   ]);
 
   // --- distributions ---
+  const EMO = {neutral: "--e-neutral", happy: "--e-happy", sad: "--e-sad", angry: "--e-angry",
+    fearful: "--e-fearful", disgusted: "--e-disgusted", surprised: "--e-surprised"};
+  dist(el("shown"), p.shown, EMO);
   dist(el("tones"), p.tones, {positive: "--positive", negative: "--negative",
     neutral: "--neutral", sarcastic: "--sarcastic", mixed: "--mixed"});
-  dist(el("emotions"), p.emotions, {});
+  dist(el("emotions"), p.emotions, EMO);
   dist(el("speakers"), p.speakers, {user: "--neutral", other: "--positive", mixed: "--mixed"});
+  dist(el("confidence"), (p.confidence || {}).levels, {high: "--positive", medium: "--mixed", low: "--negative"});
+  el("confidence-mean").textContent = p.confidence && p.confidence.n
+    ? `mean ${p.confidence.mean} over ${p.confidence.n}` : "";
 
   // --- recent ---
   const r = el("recent");
@@ -586,10 +724,13 @@ function render(d) {
     r.innerHTML = "";
     for (const u of p.recent) {
       const d2 = document.createElement("div");
-      d2.className = "utt t-" + (u.tone || "neutral");
+      d2.className = "utt " + (u.emotion ? "e-" + u.emotion : "t-" + (u.tone || "neutral"));
       const bits = [`${u.total_s}s total`, `w ${u.whisper_s}s`, `s ${u.ser_s}s`, `llm ${u.llm_s}s`];
+      if (u.emotion) bits.push(`shown ${u.emotion}`);
+      if (u.tone && u.tone !== "neutral") bits.push(`tone ${u.tone}`);
       if (u.voice && u.voice.emotion) bits.push(`voice ${u.voice.emotion}`);
       if (u.speaker) bits.push(`spk ${u.speaker}`);
+      if (u.confidence && u.confidence.level) bits.push(`conf ${Number(u.confidence.score).toFixed(2)} ${u.confidence.level}`);
       if (u.offline) bits.push("LLM OFFLINE");
       d2.innerHTML =
         `<div class="txt"></div><div class="rd"></div><div class="mt">${esc(bits.join("  ·  "))}</div>`;
@@ -634,7 +775,10 @@ async function loadModels() {
         `<span class="name">${esc(m.name)}</span>` +
         `<span class="meta">${esc(m.size_gb)} GB${m.parameter_size ? " · " + esc(m.parameter_size) : ""}` +
         `${m.quantization ? " · " + esc(m.quantization) : ""}</span>` +
-        (sel ? `<span class="badge sel">in use</span>` : "") +
+        // What this model is, for the ones config.MODEL_NOTES knows: the student
+        // versions share a size and family, so the name alone does not say which.
+        (m.note ? `<span class="meta note">${esc(m.note)}</span>` : "") +
+        (sel ?`<span class="badge sel">in use</span>` : "") +
         (res ? `<span class="badge ${res.fully_on_gpu ? "gpu" : "cpu"}">` +
                `${res.vram_gb} GB ${res.fully_on_gpu ? "on GPU" : "PARTLY CPU"}</span>` : "");
       if (!sel) {
@@ -786,7 +930,7 @@ async function loadClips() {
     box.replaceChildren();
     for (const c of list) {
       const row = document.createElement("div");
-      row.className = "utt clip t-" + (c.tone || "neutral");
+      row.className = "utt clip " + (c.emotion ? "e-" + c.emotion : "t-" + (c.tone || "neutral"));
 
       // Every string here came off disk from a transcript, i.e. from a
       // stranger's speech through Whisper -- textContent only, never markup.
@@ -829,6 +973,228 @@ async function loadClips() {
   }
 }
 
+// ----- transcript log switches ----------------------------------------------
+// Each checkbox posts immediately; the server answers with the full state so
+// the card always renders what the process actually has, not what was clicked.
+const TL_LABELS = {
+  audio: "audio (the WAV)", transcript: "transcription", result: "result (tone + read)",
+  voice: "voice (SER)", speaker: "speaker id", timing: "timings",
+};
+let tlBusy = false;
+
+function renderTranslog(s) {
+  const master = el("tl-enabled");
+  master.checked = !!s.enabled;
+  const box = el("tl-fields");
+  box.replaceChildren();
+  for (const name of s.available_fields || Object.keys(s.fields || {})) {
+    const lab = document.createElement("label");
+    lab.className = "chk";
+    const cb = document.createElement("input");
+    cb.type = "checkbox"; cb.dataset.field = name;
+    cb.checked = !!(s.fields && s.fields[name]);
+    cb.disabled = !s.enabled;
+    cb.onchange = () => postTranslog({fields: {[name]: cb.checked}});
+    lab.append(cb, document.createTextNode(" " + (TL_LABELS[name] || name)));
+    box.appendChild(lab);
+  }
+  const on = s.active;
+  el("tl-stat").textContent = (on ? "logging" : "not logging") +
+    ` · ${s.audio_files}/${s.max_audio} wavs on disk` +
+    (s.days ? ` · ${s.days} day${s.days === 1 ? "" : "s"} recorded` : "");
+  el("tl-stat").className = "stat " + (on && s.fields && s.fields.audio ? "warn" : "");
+}
+
+async function postTranslog(body) {
+  if (tlBusy) return;
+  tlBusy = true;
+  try {
+    renderTranslog(await api("/api/translog", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(body),
+    }));
+  } catch (e) { alert(e.message); await loadTranslog(); }
+  finally { tlBusy = false; }
+}
+
+async function loadTranslog() {
+  try { renderTranslog(await api("/api/translog")); }
+  catch (e) { el("tl-stat").textContent = e.message; }
+}
+el("tl-enabled").addEventListener("change", (e) => postTranslog({enabled: e.target.checked}));
+
+// ----- emotion weights --------------------------------------------------------
+// Sliders post on release ("change"), not on every pixel ("input"); the server
+// answers with the full state, so the card shows what the process really has.
+const TUNING_GROUPS = {emotion: "Emotion choice", voice: "Voice trust",
+                       confidence: "Confidence / display", split: "Sentence split"};
+let tuningBusy = false;
+
+function fmtKnob(k, v) {
+  if (k.kind === "bool") return v ? "on" : "off";
+  return k.kind === "int" ? String(v) : Number(v).toFixed(2);
+}
+
+function renderTuning(s) {
+  const box = el("tuning");
+  box.replaceChildren();
+  const groups = {};
+  for (const k of s.knobs) (groups[k.group] = groups[k.group] || []).push(k);
+  let changed = 0;
+  for (const [g, knobs] of Object.entries(groups)) {
+    const col = document.createElement("div");
+    const h = document.createElement("h3");
+    h.textContent = TUNING_GROUPS[g] || g;
+    col.appendChild(h);
+    for (const k of knobs) {
+      const row = document.createElement("div");
+      const isChanged = k.value !== k.default;
+      if (isChanged) changed++;
+      row.className = "knob" + (isChanged ? " changed" : "");
+      const lab = document.createElement("span");
+      lab.className = "lab";
+      lab.textContent = k.label.trim();
+      lab.title = (k.help ? k.help + " — " : "") + `${k.key} · default ${fmtKnob(k, k.default)}`;
+      const val = document.createElement("span");
+      val.className = "val";
+      val.textContent = fmtKnob(k, k.value);
+      let input;
+      if (k.kind === "bool") {
+        input = document.createElement("input");
+        input.type = "checkbox";
+        input.checked = !!k.value;
+        input.onchange = () => postTuning({values: {[k.key]: input.checked}});
+      } else {
+        input = document.createElement("input");
+        input.type = "range";
+        input.min = k.lo; input.max = k.hi; input.step = k.step; input.value = k.value;
+        input.oninput = () => { val.textContent = fmtKnob(k, input.value); };
+        input.onchange = () => postTuning({values: {[k.key]: Number(input.value)}});
+      }
+      input.setAttribute("aria-label", k.label.trim());
+      row.append(lab, input, val);
+      col.appendChild(row);
+    }
+    box.appendChild(col);
+  }
+  el("tuning-stat").textContent = changed ? `${changed} changed from default` : "all at defaults";
+  renderPresets(s);
+}
+
+// Preset buttons, one row per group. The active one (all its values match the
+// process right now) is drawn pressed; moving any of its sliders un-presses it.
+function renderPresets(s) {
+  const box = el("presets");
+  box.replaceChildren();
+  const groups = {emotion: "Emotion", timing: "Timing"};
+  for (const [g, name] of Object.entries(groups)) {
+    const row = document.createElement("div");
+    row.className = "row";
+    const h = document.createElement("b");
+    h.textContent = name;
+    row.appendChild(h);
+    const note = document.createElement("div");
+    note.className = "pnote";
+    const active = (s.active || {})[g];
+    for (const p of (s.presets || []).filter((p) => p.group === g)) {
+      const b = document.createElement("button");
+      b.textContent = p.label;
+      b.title = p.note;
+      if (p.id === active) { b.classList.add("pressed"); note.textContent = p.note; }
+      b.onclick = () => postTuning({preset: p.id});
+      b.onmouseenter = () => { note.textContent = p.note; };
+      b.onmouseleave = () => {
+        const a = (s.presets || []).find((q) => q.id === active);
+        note.textContent = a ? a.note : "custom: no preset matches the sliders below";
+      };
+      row.appendChild(b);
+    }
+    if (!active) note.textContent = "custom: no preset matches the sliders below";
+    box.append(row, note);
+  }
+}
+
+async function postTuning(body) {
+  if (tuningBusy) return;
+  tuningBusy = true;
+  try {
+    renderTuning(await api("/api/tuning", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(body),
+    }));
+  } catch (e) { alert(e.message); await loadTuning(); }
+  finally { tuningBusy = false; }
+}
+
+async function loadTuning() {
+  try { renderTuning(await api("/api/tuning")); }
+  catch (e) { el("tuning-stat").textContent = e.message; }
+}
+el("tuning-reset").addEventListener("click", () => postTuning({reset: true}));
+
+// ----- interpreter prompt ------------------------------------------------------
+let promptState = null;
+function promptDirty() {
+  return promptState && el("prompt-text").value !== promptState.text;
+}
+function promptStat() {
+  const s = promptState;
+  if (!s) return;
+  const n = el("prompt-text").value.length;
+  const st = el("prompt-stat");
+  st.className = "stat" + (s.custom ? " custom" : "");
+  st.textContent = (promptDirty() ? "unsaved edits · " : "") +
+    `${n} / ${s.max_chars} chars` + (n > s.max_chars ? " (too long)" : "");
+  el("prompt-save").disabled = !promptDirty() || n > s.max_chars;
+  el("prompt-revert").disabled = !promptDirty();
+  el("prompt-builtin").disabled = !s.custom;
+}
+function renderPrompt(s) {
+  promptState = s;
+  el("prompt-text").value = s.text;
+  el("prompt-path").textContent = s.path;
+  el("prompt-badge").textContent = s.custom
+    ? `custom ${s.sha}` + (s.saved_at ? ` · saved ${new Date(s.saved_at * 1000).toLocaleString()}` : "")
+    : `built-in ${s.sha}`;
+  const sel = el("prompt-history");
+  sel.replaceChildren();
+  const add = (value, label) => {
+    const o = document.createElement("option");
+    o.value = value; o.textContent = label; sel.appendChild(o);
+  };
+  add("", "Load a version…");
+  add("builtin", `built-in ${s.builtin_sha}`);
+  s.history.forEach((h, i) => add(String(i),
+    `${h.sha} · ${h.chars} chars · ${new Date(h.saved_at * 1000).toLocaleString()}`));
+  promptStat();
+}
+async function postPrompt(body) {
+  try {
+    renderPrompt(await api("/api/prompt", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(body),
+    }));
+  } catch (e) { alert(e.message); }
+}
+async function loadPrompt() {
+  try { renderPrompt(await api("/api/prompt")); }
+  catch (e) { el("prompt-stat").textContent = e.message; }
+}
+el("prompt-text").addEventListener("input", promptStat);
+el("prompt-save").addEventListener("click", () => postPrompt({text: el("prompt-text").value}));
+el("prompt-revert").addEventListener("click", () => { el("prompt-text").value = promptState.text; promptStat(); });
+el("prompt-builtin").addEventListener("click", () => {
+  if (confirm("Go back to the built-in prompt? Your saved versions stay in the list.")) postPrompt({reset: true});
+});
+// Loading a version only fills the editor; Save makes it live.
+el("prompt-history").addEventListener("change", (ev) => {
+  const v = ev.target.value, s = promptState;
+  if (!v || !s) return;
+  el("prompt-text").value = v === "builtin" ? s.builtin : s.history[+v].text;
+  ev.target.value = "";
+  promptStat();
+});
+
 // ----- poll -----------------------------------------------------------------
 async function tick() {
   try {
@@ -846,6 +1212,9 @@ async function tick() {
 tick();
 loadModels();
 loadAsr();
+loadTranslog();
+loadTuning();
+loadPrompt();
 loadClips();
 // 2s is responsive without hammering: /api/stats reads cached GPU data and
 // psutil counters, so it is cheap, but there is no reason to poll faster than

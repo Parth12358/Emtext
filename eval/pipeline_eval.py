@@ -63,7 +63,8 @@ import httpx
 
 from eval.asr_eval import wer
 from eval.ser_eval import STATEMENTS, load_clips
-from server import config
+from server import config, confidence
+from server.interpreter import load_options
 
 ROOT = Path(__file__).resolve().parent.parent
 RESULTS = ROOT / "eval" / "results"
@@ -77,6 +78,10 @@ SER_MODELS = [
     ("emotion2vec/emotion2vec_plus_base", "e2v-base"),
     ("MERaLiON/MERaLiON-SER-v1", "meralion"),
 ]
+# SER_QUANT changes SER output, so it gets its own slug: its own ASR+SER cache and
+# its own ser_backend in the CSV, instead of silently replaying the fp32 cache.
+if os.environ.get("SER_QUANT", "").strip().lower() == "int8":
+    SER_MODELS = [(m, s + "-int8") for m, s in SER_MODELS if s == "e2v-base"]
 LLM_MODELS = ["qwen3:8b", "gemma3:12b", "qwen3:14b"]
 
 # Derived from the acted emotion. This is a HEURISTIC, not ground truth: the
@@ -105,6 +110,17 @@ COLUMNS = [
     "prompt_eval_count", "eval_count", "prompt_eval_ms", "eval_ms", "load_ms",
     "total_ms", "decode_tps",
     "cpu_stage_s", "total_latency_s", "error",
+    # Confidence signals (server/confidence.py), appended so older CSVs still
+    # load: the interpreter's first-token probability for its tone, the ASR
+    # backend's confidence, voiced seconds, and the composite the server would
+    # have sent. eval/confidence_eval.py measures how each tracks tone_correct.
+    "tone_prob", "asr_conf", "voiced_s", "confidence_score", "confidence_level",
+    # Since 2026-09-22 the headline is the EMOTION (the voice label as adjusted
+    # by the interpreter), scored directly against the acted RAVDESS emotion --
+    # no EXPECTED_TONE heuristic needed. `ser_correct` is the voice alone;
+    # `emotion_correct` is what the listener saw; the difference is what the
+    # interpreter's adjustment is worth.
+    "llm_emotion", "emotion_adjusted", "emotion_prob", "emotion_correct",
 ]
 
 # Set by the SIGINT handler. 1 = finish this clip then stop; 2 = abort now.
@@ -127,7 +143,8 @@ def evict(model: str | None, quiet: bool = False) -> None:
     try:
         httpx.post(
             f"{config.OLLAMA_URL}/api/generate",
-            json={"model": model, "keep_alive": 0, "prompt": "", "stream": False},
+            json={"model": model, "keep_alive": 0, "prompt": "", "stream": False,
+                  "options": load_options()},
             timeout=30,
         )
         if not quiet:
@@ -313,6 +330,20 @@ def build_row(cell_id, ser_model, ser_backend, llm_model, meta, cached,
     ser_emotion = voice.get("emotion")
     tone = (llm_out or {}).get("tone")
     expected = EXPECTED_TONE.get(meta["true_emotion"])
+    # The same combination main.py sends on the wire, from the same inputs,
+    # so the eval scores what the listener would actually have seen.
+    emotion = (llm_out or {}).get("emotion")
+    base, ser_pen, base_is_interpreter = confidence.base_prob(llm_out, voice or None)
+    conf = confidence.score(
+        tone=tone,
+        tone_prob=base,
+        offline=bool((llm_out or {}).get("offline")),
+        asr_conf=cached.get("asr_conf"),
+        ser_conf=ser_pen,
+        voiced_s=cached.get("voiced_s"),
+        speaker_label=None,
+        scale_prob=base_is_interpreter,
+    )
 
     return {
         "cell_id": cell_id,
@@ -362,6 +393,15 @@ def build_row(cell_id, ser_model, ser_backend, llm_model, meta, cached,
         "cpu_stage_s": cached.get("cpu_stage_s"),
         "total_latency_s": round((cached.get("cpu_stage_s") or 0) + llm_s, 3),
         "error": cached.get("error", ""),
+        "tone_prob": (llm_out or {}).get("tone_prob"),
+        "llm_emotion": emotion,
+        "emotion_adjusted": int(bool((llm_out or {}).get("emotion_adjusted"))) if emotion else "",
+        "emotion_prob": (llm_out or {}).get("emotion_prob"),
+        "emotion_correct": int(emotion == meta["true_emotion"]) if emotion else "",
+        "asr_conf": cached.get("asr_conf"),
+        "voiced_s": cached.get("voiced_s"),
+        "confidence_score": conf["score"],
+        "confidence_level": conf["level"],
     }
 
 
@@ -417,11 +457,15 @@ async def collect_and_interpret(client, ser_model, slug, llm_model, clips, cache
     }
     print(f"  starting CPU worker for {ser_model} ({len(todo)} clips to compute) ...",
           flush=True)
+    # These libraries are very chatty on load, so stderr goes to a file rather
+    # than the console -- but not to DEVNULL: on 2026-10-24 the worker died on an
+    # onnxruntime DLL clash and the only message was "failed to start".
+    worker_log = RESULTS / f"_worker_{slug}.log"
     proc = subprocess.Popen(
         [sys.executable, "-u", "-m", "eval.pipeline_child", str(ROOT)],
         cwd=str(ROOT), env=env, text=True, bufsize=1,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,   # these libraries are very chatty on load
+        stderr=worker_log.open("w", encoding="utf-8"),
     )
 
     handshake = None
@@ -431,7 +475,8 @@ async def collect_and_interpret(client, ser_model, slug, llm_model, clips, cache
             break
     if not handshake or not handshake.get("ok"):
         proc.kill()
-        raise RuntimeError(f"CPU worker failed to start for {ser_model}")
+        raise RuntimeError(f"CPU worker failed to start for {ser_model}; "
+                           f"its stderr is in {worker_log}")
     backend = handshake.get("backend") or "?"
     print(f"  CPU worker ready (backend={backend}, "
           f"whisper={handshake.get('whisper_model')})", flush=True)
@@ -566,9 +611,9 @@ async def _interpret_and_write(client, Interpreter, llm_model, cached, meta_by_n
     try:
         counters["done"] += 1
         counters["elapsed"] = time.perf_counter() - counters["t0"]
-        if row["tone_correct"] != "":
+        if row["emotion_correct"] != "":
             counters["tone_n"] += 1
-            counters["tone_ok"] += int(row["tone_correct"])
+            counters["tone_ok"] += int(row["emotion_correct"])
         acc = 100 * counters["tone_ok"] / counters["tone_n"] if counters["tone_n"] else 0
         remaining = total - counters["done"]
         eta = (counters["elapsed"] / counters["done"]) * remaining if counters["done"] else 0
@@ -576,7 +621,7 @@ async def _interpret_and_write(client, Interpreter, llm_model, cached, meta_by_n
         if not quiet:
             log_row(counters["prefix"], counters["done"], total, row, acc, eta)
         elif counters["done"] % 25 == 0:
-            print(f"{counters['prefix']}{counters['done']}/{total}  tone acc {acc:.0f}%  "
+            print(f"{counters['prefix']}{counters['done']}/{total}  emotion acc {acc:.0f}%  "
                   f"eta {eta / 60:.1f}m", flush=True)
 
         write_status(phase=counters["phase"], cell_id=cell_id, llm_model=llm_model,
@@ -638,7 +683,7 @@ def summarise(csv_path: Path) -> None:
     print("\n" + "=" * 92)
     print("RESULTS BY CELL")
     print("=" * 92)
-    print(f"{'ser':<12}{'llm':<14}{'n':>5}{'SER acc':>9}{'tone acc':>10}"
+    print(f"{'ser':<12}{'llm':<14}{'n':>5}{'SER acc':>9}{'emo acc':>10}{'tone acc':>10}"
           f"{'WER':>7}{'voice sens':>12}{'cpu s':>8}{'llm s':>8}")
     print("-" * 92)
 
@@ -670,7 +715,7 @@ def summarise(csv_path: Path) -> None:
             return sum(vals) / len(vals) if vals else 0.0
 
         print(f"{backend:<12}{llm:<14}{n:>5}{pct('ser_correct'):>8.0f}%"
-              f"{pct('tone_correct'):>9.0f}%"
+              f"{pct('emotion_correct'):>9.0f}%{pct('tone_correct'):>9.0f}%"
               f"{(100 * errs / words if words else 0):>6.0f}%{sens:>12}"
               f"{mean('cpu_stage_s'):>7.2f}s{mean('llm_latency_s'):>7.2f}s")
 
@@ -815,7 +860,13 @@ async def run(args) -> None:
         vad_check(clips[: args.vad_check])
         return
 
-    cells = [(sm, slug, llm) for sm, slug in SER_MODELS for llm in LLM_MODELS]
+    # --llm replaces the list rather than filtering it: re-scoring one cell
+    # (e.g. for eval.confidence_eval) without swapping every model through
+    # VRAM, or running a model outside the default three (the small-interpreter
+    # baseline, docs/design/small-interpreter.md). Filtering used to drop an
+    # unknown name silently, so the run did nothing and said nothing.
+    llms = args.llm or LLM_MODELS
+    cells = [(sm, slug, llm) for sm, slug in SER_MODELS for llm in llms]
     if args.cells:
         cells = cells[: args.cells]
 
@@ -917,6 +968,9 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--cells", type=int, default=0,
                     help="run only the first N cells (smallest models first)")
+    ap.add_argument("--llm", nargs="*", default=None, metavar="MODEL",
+                    help="interpreter models to run, in place of the default three "
+                         "(any pulled Ollama model)")
     ap.add_argument("--include-calm", action="store_true",
                     help="fold RAVDESS 'calm' into neutral (default: excluded; "
                          "see eval/ser_eval.py for why)")

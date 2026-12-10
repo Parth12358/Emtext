@@ -13,6 +13,11 @@ namespace {
 
   const int      BAR_W = 7;      // tone edge-bar width, px
   const uint8_t  BRIGHT_PAUSED = 60;
+  // Privacy pause is a static screen the user may leave up for a long, sensitive conversation,
+  // so after a few seconds we drop the backlight to a low level -- the glyph stays readable (an
+  // unmistakable "mic off" indicator), but the backlight stops being a continuous drain.
+  const uint8_t  BRIGHT_PAUSED_DIM = 10;
+  const uint32_t PAUSED_BRIGHT_MS  = 5000;
   const int      STRIP = 12;     // thickness of the top status bar AND the button-indicator bars
 
   // User-adjustable screen brightness (the Settings "bright" row cycles these). Replaces
@@ -25,13 +30,14 @@ namespace {
   void (*cbSetting)(display::Setting) = nullptr;      // cross-module action from a row
 
   String gRead = "";            // no text until a real read arrives
-  String gTone = "positive";    // default heart is RED (positive) on start
+  String gTone = "neutral";     // the heart is quiet gray until the first read
   String gTranscript = "";
   bool   gLowConf = false;
   bool   connReady = false;
   int    connState = 0;                           // 0 = searching/off, 1 = ready, 2 = degraded
   bool   processing = false;
   bool   paused = false;
+  uint32_t pausedSince = 0;                       // millis() pause began -> the paused screen dims after PAUSED_BRIGHT_MS
   bool   portalOn = false;
   bool   bA = false, bB = false, bPwr = false;   // button-held -> press indicators
   int    pingMs = -1;                            // median RTT (ms) from net; -1 = unknown
@@ -62,10 +68,22 @@ namespace {
   uint16_t cFaint(){ return M5.Display.color565( 90,  90,  90); }
 
   struct Bar { uint16_t color; bool dashed; bool show; };
-  // Undertale soul colors carry the tone on the heart mark (pure color-only, per design).
-  // `show` also gates the History tick: neutral shows no tick (absence is the signal).
+  // Undertale soul colors carry the emotion on the heart mark (pure color-only, per
+  // design). Since fw 0.2.0 the key is the server's headline EMOTION -- the seven
+  // labels of the voice model -- and the six chromatic souls map onto the six
+  // non-neutral ones. The five old tone names still resolve, so an older server
+  // (which sends only `tone`) keeps its colours. `show` also gates the History
+  // tick: neutral shows no tick (absence is the signal).
   Bar toneBar(const String& t) {
     auto& d = M5.Display;
+    // emotions (the headline)
+    if (t == "angry")     return { d.color565(255,   0,  40), false, true };  // red    -- Determination
+    if (t == "surprised") return { d.color565(255, 140,   0), false, true };  // orange -- Bravery
+    if (t == "happy")     return { d.color565(255, 216,   0), false, true };  // yellow -- Justice
+    if (t == "disgusted") return { d.color565(  0, 192,   0), false, true };  // green  -- Kindness
+    if (t == "fearful")   return { d.color565( 66, 255, 255), false, true };  // cyan   -- Patience
+    if (t == "sad")       return { d.color565(  0, 120, 255), false, true };  // blue   -- Integrity
+    // tones (older servers)
     if (t == "positive")  return { d.color565(255,   0,  40), false, true };  // red    -- Determination
     if (t == "negative")  return { d.color565(  0, 120, 255), false, true };  // blue   -- Integrity
     if (t == "sarcastic") return { d.color565(190,  30, 255), false, true };  // purple -- Perseverance
@@ -176,7 +194,9 @@ namespace {
 
   void drawPaused() {                               // privacy screen: unmistakable
     auto& d = M5.Display;
-    d.setBrightness(BRIGHT_PAUSED);
+    // Full brightness for the first few seconds, then low -- computed from pausedSince so any
+    // redraw while paused lands on the right level (idempotent with the dim step in loop()).
+    d.setBrightness(millis() - pausedSince >= PAUSED_BRIGHT_MS ? BRIGHT_PAUSED_DIM : BRIGHT_PAUSED);
     d.fillScreen(TFT_BLACK);
     int cx = d.width() / 2, cy = d.height() / 2;
     int bw = 8, bh = 34, gap = 10;
@@ -289,10 +309,10 @@ namespace {
       d.setTextColor((i <= stage) ? TFT_WHITE : cFaint(), TFT_BLACK);
       d.drawString(rows[i], gx + 14, gcy);
     }
-    if (failed) {
-      d.setTextDatum(bottom_center); d.setTextColor(cMis(), TFT_BLACK);
-      d.drawString("retrying...", W / 2, d.height() - 6);
-    }
+    // Always advertise the escape hatch: a Wi-Fi mis-config would otherwise strand the
+    // device on this screen. Holding B during boot opens the setup portal (emtext.ino).
+    d.setTextDatum(bottom_center); d.setTextColor(cFaint(), TFT_BLACK);
+    d.drawString("hold B: Wi-Fi setup", W / 2, d.height() - 6);
   }
 
   // Pre-sleep grace: dim full-screen crescent (a moon = sleeping) + a big countdown. The
@@ -583,6 +603,11 @@ void display::loop() {
       setState(State::Dark);
   }
 
+  // Privacy pause: keep the glyph lit briefly, then drop to a low backlight. No redraw --
+  // the static glyph stays; only the backlight changes. (Idempotent with drawPaused.)
+  if (paused && millis() - pausedSince >= PAUSED_BRIGHT_MS)
+    M5.Display.setBrightness(BRIGHT_PAUSED_DIM);
+
   // Keep the top bar live (battery %, charging bolt, ping) without a full redraw/flicker.
   static uint32_t lastBar = 0;
   if (!paused && !clipRec && !clipSaving && !statusOn && !overlay && st != State::Dark && millis() - lastBar >= 5000) {
@@ -746,6 +771,7 @@ void display::onSetting(void (*cb)(Setting)) { cbSetting = cb; }
 
 void display::setPaused(bool on) {
   paused = on;
+  if (on) pausedSince = millis();     // start the bright-then-dim timer for the privacy screen
   LOG_INFO("paused -> %d", (int)on);
   if (on) draw();
   else    setState(State::Glance);    // leaving pause returns to the read (auto-dims after 8s)

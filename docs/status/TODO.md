@@ -5,6 +5,149 @@ next person doesn't have to rediscover it.
 
 ---
 
+## Emotion presets: what the eval data says about each knob (2026-11-26)
+
+The dashboard's Emotion weights card has presets (`server/tuning.py`, `PRESETS`). Their
+numbers come from replaying existing CSVs, not new runs:
+
+- **Blend** (voice <-> interpreter), on `model_student_v3.csv` (34 cases x 3). The student
+  moved the voice label 7 times, all correctly; 6 were weak-voice lines (conf 0.22-0.27)
+  whose words are plainly neutral. Assuming the interpreter's ~0.97 on its pick (two probes):
+  emotion 94.1% for w >= 0.25, 91.2% at 0.2, 88.2% at <= 0.15. **Voice-heavy down to 0.25
+  is free on this suite; below it the weak-voice cases are lost.** RAVDESS cannot test it
+  (the student moved 0 of 280).
+- **Confidence**, on `pipeline_student_v3.csv` (280 RAVDESS clips, studio, so a ceiling).
+  Input AUROCs: ser_confidence 0.78, voiced_s 0.62, asr_conf 0.52. The 1.5 s
+  `CONFIDENCE_MIN_VOICE_S` floor penalises nearly every clip (voiced median 0.63 s at RMS
+  150): at 1.0 s, 65 reads go bold at 96.9% instead of 18; with the short penalty off, 244
+  at 91.8% and 'not sure' holds 11 reads at 45.5% (mostly the wrong ones, which is its job).
+
+| preset | blend | bold (acc) | 'not sure' (acc) | test-case emotion |
+|---|---|---|---|---|
+| Measured default | 1.0 | 18 (100%) | 32 (69%) | 94.1% |
+| Voice-led | 0.3 | 68 (97%) | 12 (42%) | 94.1% |
+| Voice-first | 0.2 | 251 (91%) | 12 (42%) | 91.2% |
+| Voice only | 0.0 | (as voice-first) | | 88.2% |
+| Careful display | 1.0 | 65 (97%) | 37 (68%) | 94.1% |
+
+Not measured: real speech. RAVDESS SER is 89% on clips this short, live speech is not, so
+relaxing the short-voice penalty is likely kinder on RAVDESS than in a room. The
+weak-voice cutoff (`SER_MIN_CONFIDENCE`) also changes the prompt's "low confidence" flag,
+which the replay cannot see; re-run `eval.model_eval` before trusting a preset that moves it.
+
+---
+
+## Long utterances: split into sentences after ASR (2026-11-26)
+
+### The problem, from the real transcript log
+
+Of the 256 utterances logged on real speech (2026-09-22 to 09-25), **140 (55%) ran into
+the 15 s `MAX_UTTERANCE_MS` cap**. The median was 15 s and 25 words, and 48% held three or
+more sentences. A read of a paragraph is too vague to help, and its SER label is an average
+over every sentence in it. The cause is the VAD, not the talker: Parakeet's token timings
+on one capped clip show 1.8 s and 3.5 s pauses that the energy VAD counted as speech,
+because the room's background cleared the threshold.
+
+### What was built
+
+`server/sentences.py`: after ASR, cut at `.`/`?`/`!` using the per-token timestamps,
+merge pieces under 1.5 s or 3 words into a neighbour, cap at 6, and slice the audio at the
+gap midpoints. Each piece goes out as an ordinary utterance/read pair with its own id, SER
+and read, the earlier pieces as context (`main.py`). Default on (`SENTENCE_SPLIT`).
+`CLIP_RETENTION_N` went from 8 to 24 so a hold still covers ~45 s.
+
+Checked on the 12 logged WAVs that kept audio, streamed through the wire protocol on a
+scratch server: the 15 s clips became 2-5 pieces at the right sentence ends ("Oh. Oh my
+God." stays one piece), short clips stayed whole, and the 5-piece argument got 5 distinct
+reads instead of one. 12 clips is a smoke test, not an eval.
+
+### Fixed same day: `voiced_s` undercounted quiet rooms, and the split made it visible
+
+`confidence.py`'s "too short to read the voice" uses `speaker.voiced_fraction`, which
+counts frames above the FIXED `SPEECH_RMS` (500), not the segmenter's adaptive threshold.
+These logged clips sit at RMS ~200-900, so a 15 s conversational clip counts as **2.2 s
+voiced**, and 3-4 s sentence pieces as 0.2-1.6 s, under the 1.5 s floor. Most piece reads
+therefore carry the R_SHORT penalty. The bug predates the split (it hit whole utterances
+too) but now bites on nearly every piece. **Fixed:** `main.py` now passes the segmenter's
+threshold at close (`segmenter.speech_rms`) into `voiced_fraction`; on the two capped clips
+above voiced seconds went 4.8 -> 9.5 and 2.2 -> 9.0. The RAVDESS confidence numbers are
+unaffected: `pipeline_eval --speech-rms 150` fixes the threshold, so its `voiced_s` already
+used the threshold the segmenter used. Live confidence on real rooms has not been re-scored;
+that needs labelled real speech.
+
+### Live split, same day: sentences go out while the talker is still talking
+
+In use the split arrived as a burst: nothing for up to 15 s, then 3-5 reads at once. So the
+open utterance is now re-transcribed every 1.5 s of new audio (`LIVE_SPLIT_EVERY_S`) and
+each finished sentence is sent at once and trimmed from the segmenter's buffer
+(`Segmenter.peek/consume`). Finished = a later sentence has started, or the ASR's last
+token is a full stop with `LIVE_SPLIT_PAUSE_S` (0.8 s) of nothing after it: the
+END_SILENCE rule judged by the ASR, which hears the pauses the energy VAD misses here. A
+per-connection `_Turns` ticket keeps reads in audio order.
+
+Streamed in real time on a scratch server (four logged clips, 15 s each at most):
+
+| clip | first read, live split OFF | live split ON |
+|---|---|---|
+| `..._6b4b` (argument, 5 sentences) | 16.5 s, then all 5 within 0.7 s | 2.0 s, then one every 1.5-4.5 s |
+| `..._bff5` ("Trouble. For real...") | ~16 s | 5.1 s (9.7 s before the pause rule) |
+| `..._1677` | ~13 s | 8.4 s |
+
+Costs: one extra Parakeet pass per 1.5 s of speech, and the live transcripts are made on a
+partial buffer, so they sometimes differ from what one pass over the whole would give
+("what you is the truck"). Not measured for WER; the logged audio is too little to.
+
+### Root cause on the pendant: it stops sending before the server hears a pause (fixed)
+
+The browser was fast and the pendant slow. The pendant gates its own audio
+(`firmware/emtext/src/audio/audio.cpp`: energy floor 256 after DC removal, `HANGOVER_MS`
+500) and sends NOTHING once the gate closes. The segmenter advances only on frames and
+needs `END_SILENCE_MS` (650) of quiet, so it never closed: an utterance waited for the
+next speech (glued on) or the 15 s cap. The server saw 13.6 KB/s from the pendant against
+32 KB/s of live audio. This, not room noise, explains most of the capped utterances.
+
+Fix, server side, no reflash: `Segmenter.idle(gap_ms)` counts a gap in the CLIENT's
+stream as trailing silence, called by a wall-clock watcher in `main.py` once no frame has
+arrived for `CLIENT_GAP_MS` (400, above normal frame jitter). Close reason `client_gap`.
+A simulated pendant (same gate, 64 ms chunks, real time) on two one-sentence logged clips:
+before, **no read until the next speech**; after, the read 0.6-0.8 s after the speech ended.
+
+Firmware follow-up, done in fw 0.2.2 (not yet measured on hardware): `HANGOVER_MS` 500 <
+`END_SILENCE_MS` 650 meant the server closed on the client gap (~900 ms after speech) instead of
+its own 650 ms. Now 800 ms, plus a ~192 ms client pre-roll so the gate's opening chunk is not
+the first audio the server gets.
+
+### Streaming ASR, same day: live words and endpoint cuts
+
+`server/streaming.py` adds a streaming recognizer for `partial` frames (live words,
+`?partial=1`) and sentence endpoints. Chosen on three logged clips: Nemotron Speech
+Streaming 0.6B (160 ms) punctuates and is close to Parakeet at RTF 0.31; NeMo FastConformer
+80 ms is RTF 0.08 but lowercase, unpunctuated and much worse. Endpoints fire at the
+clips' pauses; `partial` updates every ~0.2 s.
+
+Bug found and fixed while testing: an endpoint first cut at the end of the audio received
+so far, which by then included the next sentence's first syllable; Parakeet then dropped
+"that's perfect enough to be here" entirely. The forced cut now stops at the endpoint's
+last token + 0.35 s.
+
+**Cost, measured as drift, not WER:** on the same three clips (hard audio, overlapping
+voices), each mode's joined transcripts against one Parakeet pass over the whole clip:
+whole utterances 34-39%, live split 45-54%, live split + endpoint cuts 51-57%. First read
+14.7-17.4 s whole vs 1.8-8.5 s live. So reads arrive ~10 s sooner and cutting live costs
+~10-20 points of drift on this audio. Real WER needs hand-corrected references (the
+`server.translog --export` path); until then treat the live text as somewhat noisier.
+
+### Not done
+
+- `partial` on the pendant: firmware does not draw it yet (it would need a live line on
+  the glance and must not wake the screen every 150 ms).
+- Whether this room's noise also keeps the VAD from hearing pauses on a CONTINUOUS client
+  is still open. Needs real audio (transcript log `audio` on for a minute).
+- Saved clips of a split utterance hold only the pieces' audio; long pauses between
+  sentences (non-speech by ASR) are not in the WAV.
+
+---
+
 ## The VAD cannot hear quiet speech (`SPEECH_RMS`)
 
 **Status:** IMPLEMENTED 2026-09-20 (noise-floor-relative threshold); needs a
@@ -141,17 +284,26 @@ the LLM judged them on wrong words. SER and WER columns are still usable.
 
 ## Whisper accuracy in a noisy room
 
-**Status:** open; the alternatives are now INSTALLED and switchable (2026-09-19)
-· **Affects:** `server/config.py` (`ASR_MODEL`), `server/transcriber.py`
+**Status:** default switched to `parakeet:v3` on 2026-09-22; the real-room
+measurement is still owed · **Affects:** `server/config.py` (`ASR_MODEL`),
+`server/transcriber.py`
+
+Update 2026-09-22: `ASR_MODEL` now defaults to `parakeet:v3` (multilingual; it
+was briefly `parakeet:v2` the same day). On the SAPI set v3 scored 6.0% WER at
+0.10 s per utterance, level with `whisper:base`'s 6.0% at 0.26 s and one
+numeral-formatting error behind v2's 4.8%; as a transducer it does not
+hallucinate on silence, and it covers 25 languages at the same cost. `WHISPER_MODEL`
+set explicitly still wins (`whisper:<name>`), so nobody's start script changes
+behaviour silently. The caveat below is unchanged: this was decided on clean
+synthetic speech, and a real recording must confirm it.
 
 Update 2026-09-19: `transcriber.py` now carries a catalogue -- Whisper `base` /
 `distil-small.en` / `small.en` / `distil-large-v3` / `large-v3-turbo`, Parakeet TDT
 0.6B v2/v3, Moonshine tiny/base, SenseVoice small -- switchable live from the
-dashboard. `python -m eval.asr_eval` scores all of them. The instruction below
-still stands: the default has NOT been changed, because the only eval audio is
-SAPI. Record real-room utterances into `experiments/asr/` first.
+dashboard. `python -m eval.asr_eval` scores all of them. Record real-room
+utterances into `experiments/asr/` and re-score before trusting the choice.
 
-`base` is the default and is the weakest link now that SER dropped to ~0.12 s --
+`base` was the default and the weakest link once SER dropped to ~0.12 s --
 Whisper is the largest CPU cost in the pipeline at ~0.24 s, and the transcript
 sets a ceiling on how good any read can be.
 
@@ -710,7 +862,27 @@ The guard returns before `import torch`, so nothing heavy is imported at all.
 
 ## Audio-native LLM could replace Whisper entirely
 
-**Status:** idea, blocked on tooling · **Affects:** architecture
+**Status:** MEASURED 2026-09-22, NOT adopted · **Affects:** architecture
+
+### Measured (2026-09-22)
+
+Three local audio LLMs on llama.cpp (Vulkan, Arc B580), same 280 RAVDESS clips
+and baselines as `pipeline.csv`, production prompt verbatim. Full report:
+`docs/reports/audio-llm.md`. The harness was removed with the decision; the
+report records the method in enough detail to rebuild it.
+
+| model | audio tone / v.sens | `neutral` share | follows wrong hint / audio | RAVDESS WER | audio latency |
+|---|---|---|---|---|---|
+| gemma4-e4b (Q4_0) | 14% / +0 | 100% | 91% / 0% | 11% | 0.90 s |
+| voxtral-mini (Q4_K_M) | 14% / -4 | 96% | 99% / 0% | 9% | 0.92 s |
+| qwen25-omni-7b (Q4_K_M) | 16% / -1 | 98% | 25% / 4% (72% neither) | 3% | 1.27 s |
+| qwen3:14b + emotion2vec (current) | 81% / +48 | -- | -- | 2% (parakeet) | 0.30 + 0.89 s |
+
+They do not hear tone (audio is indistinguishable from the text-only floor),
+two of three follow a five-word wrong transcript over the delivery every time,
+and none is faster than the CPU ASR + GPU LLM split or fits beside qwen3:14b
+in 12 GB. The prediction below held locally, and worse than the published
+numbers. Original entry kept for the record:
 
 An audio-in LLM could take the waveform directly and produce transcript + tone in
 one pass, removing Whisper and the valence hand-off.
@@ -962,3 +1134,191 @@ run-to-run variance.
 Reproduce: `python -m eval.spk_eval` (the keeper version of the original
 throwaway probes; `--real me.wav conv.wav` is the tool for the real-room
 measurement above).
+
+---
+
+## Confidence on every read (built 2026-09-22)
+
+Every `read` frame now carries `"confidence": {"score", "level", "reasons"}`,
+computed in `server/confidence.py` (pure, self-tested) from signals the pipeline
+already had and threw away: the probability Ollama assigns to the first token
+of the chosen tone (`logprobs`, pre-grammar-mask, so it is a real distribution
+over the enum), the transcriber's own confidence, SER confidence, voiced
+seconds, and the speaker label. RESEARCH.md §4.8 / §4.10 / §6.5: calibrate, abstain
+on short utterances, and suppress rather than hedge. Browser hides a `low` read
+behind a "not sure" chip; the pendant renders it faint; the server always sends it.
+
+### Measured (`eval/results/pipeline_conf.csv`, emotion2vec x qwen3:14b, 280 RAVDESS clips, parakeet:v3)
+
+Reproduce: `python -m eval.confidence_eval --csv eval/results/pipeline_conf.csv --fit`.
+"Correct" means the tone matched the acted emotion; overall tone accuracy 76.4%.
+
+| signal              | AUROC vs tone_correct | verdict |
+|---------------------|-----------------------|---------|
+| `tone_prob` (LLM)   | 0.812                 | the base score; wrong reads sit at 0.6-0.9, right ones at ~1.0 |
+| composite score     | 0.842                 | penalties help a little over tone_prob alone |
+| `voiced_s`          | 0.610                 | weak but real; keeps the §4.10 short-clip penalty |
+| `ser_confidence`    | 0.547                 | coin flip: emotion2vec is confident whether or not the LLM is right |
+| `asr_conf`          | 0.452                 | coin flip here (RAVDESS transcripts are near-perfect); kept only as a misheard-words flag at 0.35 |
+
+- **Platt scaling gains nothing.** The fit (a=0.35, b=-0.94) moves ECE 0.187 to
+  0.186. The identity is shipped; `--fit` only recommends values when ECE
+  improves by 0.01 or more.
+- **Shipped cut-offs** `CONFIDENCE_HIGH=0.9`, `CONFIDENCE_LOW=0.6` give the
+  listener: high 63 reads (22%) at 96.8% accuracy, medium 176 (63%) at 83.0%,
+  low 41 (15%) at 17.1%. The old defaults (0.7 / 0.4) put 8 reads in `low` at
+  12.5% and 207 in `medium` at 72.9%, i.e. nearly everything looked the same.
+- Composite ECE is 0.145; the score is over-confident in the 0.6-0.8 bins, which
+  is the "too short" band (see below), and honest above 0.9.
+
+### Caveats
+
+- **68% of RAVDESS clips have under 1.5 s of voiced audio**, so nearly every
+  RAVDESS read carries the `too short to read the voice` penalty and the bulk
+  of scores land at 0.6-0.7. Live speech is longer; expect more `high` reads
+  there than the table suggests. The 1.5 s floor is §4.10's number, not fitted.
+- `asr_conf` is backend-specific (exp of Whisper's mean `avg_logprob`, exp of
+  Parakeet's minimum token log-prob) and has only been profiled on clean
+  speech. Measured on `experiments/asr`: parakeet:v3 0.93 on a clean line,
+  0.53 on the "415" line; whisper:base 0.77. Noisy-room numbers are unknown.
+- The SER threshold `SER_MIN_CONFIDENCE=0.4` is also written as "about 0.4"
+  **inside `SYSTEM_PROMPT`**; the env var does not change the prompt text.
+- `interpreter offline` now scores 0 / `low` with its own reason, so the client
+  can finally tell "unsure" from "dead" without `neutral` changing meaning.
+
+### Open
+
+- Fit the cut-offs on real conversation once the transcript log has a few
+  hundred labelled lines; RAVDESS is acted, studio, single-speaker.
+- `mixed` speaker label and `mixed` tone penalties are untested (RAVDESS never
+  produces either).
+
+---
+
+## The headline is the SER's emotion; the interpreter adjusts it (built 2026-09-22)
+
+The listener found the five-way tone verdict (positive / negative / neutral /
+sarcastic / mixed) less useful than the seven emotions the voice model already
+produces, so the roles were swapped: **the SER label is the primary source and
+the LLM supports it**. The `read` frame now carries
+`"emotion": {"label", "voice", "adjusted"}` in `ser.EMOTIONS`; the LLM's
+schema requires an `emotion` and the prompt tells it to START from the voice
+label and move it only when the words make it untenable. Interpreter offline =
+the voice label untouched; SER off = words alone. `tone` stays for sarcasm and
+mixed lines and for older clients. Every client colours by `emotion.label`;
+the pendant (fw 0.2.0) maps the six non-neutral emotions onto the six chromatic
+Undertale souls.
+
+### Measured (`eval/results/pipeline_emotion.csv`, emotion2vec x qwen3:14b, 280 RAVDESS clips)
+
+Reproduce: `python -m eval.pipeline_eval --llm qwen3:14b --cells 1 --limit 280 --speech-rms 150 --csv eval/results/pipeline_emotion.csv`
+then `python -m eval.confidence_eval --csv eval/results/pipeline_emotion.csv --fit`.
+
+| | accuracy vs acted emotion |
+|---|---|
+| SER alone (`ser_correct`) | 88.9% |
+| shown emotion, after the interpreter (`emotion_correct`) | 88.2% |
+
+- **The interpreter defers almost always.** 3 of 280 rows were adjusted, all
+  happy -> neutral, and all three were wrong (the SER had 2 of 3 right). That is
+  the expected shape on RAVDESS: the words are neutral by construction, so the
+  LLM has nothing to add and can only hurt. The case for the adjustment is real
+  speech, where the words carry information -- RAVDESS cannot measure it.
+- Per emotion the SER and the shown label agree everywhere except happy
+  (87.5% -> 82.5%, the three adjustments).
+- The old tone channel got worse under the new prompt and is now secondary:
+  RAVDESS tone accuracy (vs the EXPECTED_TONE heuristic) 76.4% -> 63%, and
+  `eval/tone_cases.jsonl` 88% -> 82% on one run (passive-aggression 50%,
+  sarcasm 75%; `mm-01a`/`mm-03a` now over-call sarcasm on a warm voice,
+  `pa-03`/`pa-04` fall to neutral). Nothing here is tuned yet: the prompt
+  gained one paragraph and the JSON gained one field, and the model's
+  attention moved with them. Open.
+
+### Confidence had to change with it
+
+With the LLM copying the voice label, its own probability for the emotion says
+nothing about whether the label is right: `emotion_prob` AUROC 0.59 against
+correctness, while `ser_confidence` scores 0.76. So `confidence.base_prob()`
+makes the base of the score the **voice model's confidence for an unadjusted
+read** and the interpreter's probability only for an adjusted one. Composite
+AUROC went 0.62 -> 0.78 with that rule; with the shipped cut-offs (0.9 / 0.6):
+high 79 reads at 97.5%, medium 182 at 87.9%, low 19 at 52.6%. The `--fit`
+Platt line in `confidence_eval` now applies only to adjusted reads.
+
+### Open
+
+- Re-measure on real conversation once the transcript log has labelled lines;
+  RAVDESS can only show that the adjustment does no harm, not that it helps.
+- The tone regression above. Either tune the prompt for both fields or accept
+  that `tone` is now a sarcasm flag. (`tone_cases.jsonl` now carries
+  `expect_emotion` and `model_eval` scores the headline, as of 2026-10-24; see
+  "Stage 0 measured" below.)
+- Website copy and demo still speak in the five tones.
+
+---
+
+## A fine-tuned ≤1.5B interpreter (researched 2026-10-03)
+
+**Status:** researched, nothing built or measured · **Found:** 2026-10-03 ·
+**Affects:** `server/interpreter.py` and `server/config.py` (only if adopted);
+full write-up in `docs/design/small-interpreter.md`
+
+`qwen3:14b` costs 9.3 GB of the B580's 12 GB and ~0.89 s per read, most of it
+decode (~26 tokens at ~41 tok/s). A distilled 0.6-1.5B model would be several
+times faster and could run on the CPU, but its quality ceiling is the teacher's
+unless it is trained on real labelled speech, which does not exist yet.
+Compute is not the constraint: a full H100 sweep is under $15.
+
+### Stage 0 measured (2026-10-24)
+
+Full write-up, with per-emotion tables and the Stage 1 implications:
+`docs/reports/small-interpreter-stage0.md`. Today's prompt, unchanged, against the
+three current models. `tone_cases.jsonl`
+now carries `expect_emotion`, and `model_eval` scores it beside two no-LLM floors.
+"Always neutral" scores 59% and "copy the voice label" 85%, so the emotion number
+means something only as a margin over 85%. `eval/results/model_stage0.csv` (34
+cases x 3 runs) and `eval/results/pipeline_stage0.csv` (280 RAVDESS clips,
+emotion2vec, `--speech-rms 150`; SER alone 89%):
+
+| model | tone | emotion | pairs | literal / low-conf | sarcasm | PA | RAVDESS emotion | voice sens | read |
+|---|---|---|---|---|---|---|---|---|---|
+| qwen3:0.6b | 63% | 60% | 1/6 | 100% / 100% | 17% | 0% | 51% | +4% | 0.18 s |
+| qwen3.5:0.8b | 26% | 66% | 0/6 | **13% / 0%** | 0% | 0% | 34% | -41% | 0.24 s |
+| granite4:1b-h | 60% | 79% | 1/6 | 100% / 100% | 0% | 0% | 18% | +0% | 0.36 s |
+| qwen3:8b | 77% | 96% | 4/6 | 100% / 100% | 58% | 0% | 64% | +18% | 0.53 s |
+| gemma3:12b | 79% | 88% | 3/6 | 100% / **0%** | 75% | 75% | 62% | +36% | 1.29 s* |
+| qwen3:14b | 84% | 96% | 2/6 | 100% / 100% | 75% | 92% | 85% | +30% | 0.85 s** |
+
+\* and \*\*: games, Wallpaper Engine and a browser held ~2.2 GB of VRAM during the
+run, so qwen3:14b spilled ~2.4 GB into shared memory and measured 3.6-6.2 s while
+Ollama still said "100% GPU". 0.85 s is the same day's clean run. gemma's 1.29 s
+may be inflated too. Re-measure both with those apps closed.
+
+- **No small model is usable zero-shot.** None beats "copy the voice" on emotion.
+  All three score 0% on passive aggression, and qwen3.5:0.8b also fails the
+  listener-safety gate (it calls plain logistics `positive`).
+- **On real audio, only qwen3:14b keeps the voice label.** RAVDESS words are
+  neutral, so every move is a loss. 14b moves 12 of 280 (happy -> neutral). qwen3:8b
+  moves 73 and gemma 82, mostly towards `neutral`. granite moves 216, all towards
+  `neutral`, and qwen3:0.6b turns angry into happy 50 times. The prompt's "start
+  from the voice label" is followed only by the 14B. A small interpreter would need
+  either a fine-tune that learns to defer, or the emotion taken out of its hands.
+- gemma3:12b's tone low-confidence guard is 0% here. Earlier runs had it at 100%,
+  so it looks like a regression since the emotion paragraph joined the prompt.
+- `qwen3:14b`'s RAVDESS emotion is 85%, against 88.2% on 2026-09-22.
+
+### Open
+
+- Re-time gemma3:12b and qwen3:14b on a clear GPU
+  (`python -m eval.model_eval --models gemma3:12b qwen3:14b --runs 3`).
+- The existing reads cannot be training data: 280 RAVDESS reads have 45 distinct
+  strings ("noticing kids" x54).
+- A consented real-speech test set is the long pole, and it is also the
+  missing test for the current 14B.
+- Training on the B580 under Windows is blocked by torch-xpu-ops#5220 (bf16 NaN);
+  Linux/WSL2 has a working recipe.
+- Published speed (2026-10-07, design doc §3.1): llama.cpp CPU Q4_0 decode is
+  ~100-210 tok/s for the ≤1.2B candidates, which estimates to ~0.2-0.5 s per read
+  on the 9600X (vs 0.89 s today). There are no B580 numbers for any model under 3B, and
+  none for Granite-H at all. Run `llama-bench -p 300 -n 25` locally to replace the estimates.
+

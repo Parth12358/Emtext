@@ -39,6 +39,16 @@
     --neutral: #857d73;
     --sarcastic: #7d55c9;
     --mixed: #c4861a;
+    /* Emotion palette: the seven labels the voice model produces, which are
+       the headline since 2026-09-22 (the tone palette above stays for the
+       secondary chip and for older servers that send no `emotion`). */
+    --e-neutral: var(--neutral);
+    --e-happy: #d19a00;
+    --e-sad: #3b7bd4;
+    --e-angry: #d4433a;
+    --e-fearful: #2a9d96;
+    --e-disgusted: #5f9e3a;
+    --e-surprised: #e0772a;
     --r-lg: 22px; --r: 14px; --r-sm: 10px;
     --raise: 7px 7px 14px var(--sh-dark), -7px -7px 14px var(--sh-light);
     --raise-sm: 3px 3px 7px var(--sh-dark), -3px -3px 7px var(--sh-light);
@@ -140,6 +150,10 @@
     padding: 16px 18px 14px; margin-bottom: 18px;
     animation: rise .18s ease-out;
   }
+  /* The live line (streaming ASR): what is being said right now, not yet read. */
+  .entry.partial { box-shadow: var(--press); background: transparent; animation: none; }
+  .entry.partial .transcript { color: var(--ink-2); font-style: italic; }
+  .entry.partial .transcript::after { content: " 6"; }
   @keyframes rise { from { opacity: 0; transform: translateY(-4px);} to { opacity:1; transform:none;} }
   .transcript { font-size: 17px; line-height: 1.45; }
   .read {
@@ -154,6 +168,24 @@
   }
   .read-text { font-weight: 600; color: var(--tone, var(--ink)); }
   .read .pending { color: var(--ink-3); font-weight: 400; font-style: italic; }
+  /* A streamed read still being written (read_partial): the emotion colour is
+     already right, the text is lighter until the final read frame lands. */
+  .read .streaming { opacity: .7; }
+  .top .opt { display: flex; gap: 6px; align-items: center; font-size: 12.5px; color: var(--ink-2);
+              cursor: pointer; user-select: none; }
+  /* Confidence as weight. medium: quieter tint and type. low: the read is
+     hidden behind the chip until clicked, then shown at medium weight. */
+  .read.c-medium { background: color-mix(in srgb, var(--tone, var(--neutral)) 4%, var(--surface)); }
+  .read.c-medium .read-text { font-weight: 500; opacity: .8; }
+  .read.c-low { background: var(--surface); cursor: pointer; }
+  .read.c-low .read-text { font-weight: 500; opacity: .7; }
+  .read.c-low.hidden .read-text { display: none; }
+  .read.c-low .tone-dot { opacity: .5; }
+  .conf {
+    font-size: 11px; font-weight: 600; padding: 1px 9px; border-radius: 999px;
+    color: var(--ink-2); box-shadow: var(--press-sm); flex: 0 0 auto;
+  }
+  .conf.low { color: var(--mixed); }
   .t-neutral .read-text { color: var(--ink); }
   /* Tone modifiers set one variable; the well, bead and text read it. */
   .t-positive  { --tone: var(--positive); }
@@ -161,6 +193,23 @@
   .t-neutral   { --tone: var(--neutral); }
   .t-sarcastic { --tone: var(--sarcastic); }
   .t-mixed     { --tone: var(--mixed); }
+  .e-neutral   { --tone: var(--e-neutral); }
+  .e-happy     { --tone: var(--e-happy); }
+  .e-sad       { --tone: var(--e-sad); }
+  .e-angry     { --tone: var(--e-angry); }
+  .e-fearful   { --tone: var(--e-fearful); }
+  .e-disgusted { --tone: var(--e-disgusted); }
+  .e-surprised { --tone: var(--e-surprised); }
+  .read .emo {
+    font-size: 12.5px; font-weight: 700; letter-spacing: .01em; flex: 0 0 auto;
+    color: var(--tone, var(--ink));
+  }
+  .read .tone-tag {
+    font-size: 11px; font-weight: 600; padding: 1px 8px; border-radius: 999px;
+    color: var(--ink-2); box-shadow: var(--press-sm); flex: 0 0 auto;
+  }
+  .read .tone-tag.sarcastic { color: var(--sarcastic); }
+  .read .tone-tag.mixed { color: var(--mixed); }
 
   /* Secondary line: how the voice sounded, from the SER model. Deliberately
      quiet -- supporting evidence for the read above it, not a headline, and
@@ -214,6 +263,9 @@
   </div>
   <div class="meter"><div id="level"></div></div>
   <span id="state" class="pill">idle</span>
+  <label class="opt" title="show the read while the interpreter writes it (read_partial frames); reconnects">
+    <input type="checkbox" id="stream-reads"> stream reads
+  </label>
   <nav>
     <a href="/" aria-current="page">app</a>
     <a href="/enroll.html" id="enrol-link" title="record your own voice so your lines are not interpreted">enrol voice</a>
@@ -231,7 +283,9 @@
       <b>“Oh wonderful, that's just perfect.”</b> — once brightly, once flatly.<br>
       <b>“You are unbelievable, you know that?”</b> — once warmly, once angrily.</p>
     <p class="try-note">Pause for about a second between sentences: that silence is
-    how the app knows a sentence ended. A read takes a few seconds to arrive.</p>
+    how the app knows a sentence ended. A read takes a few seconds to arrive.
+    Reads the app is less sure of come fainter, and ones it is not sure of stay
+    behind a “not sure” chip until you click them.</p>
   </div></div>
 </main>
 
@@ -267,7 +321,13 @@ if (_params.get("token")) {
 // served over TLS — which is every path to the outside world (Cloudflare Tunnel,
 // any reverse proxy). The ESP32 firmware needs the same wss:// treatment.
 const WS_SCHEME = location.protocol === "https:" ? "wss:" : "ws:";
-const WS_URL = `${WS_SCHEME}//${location.host}/stream`;
+// ?partial=1: also send live words while someone talks (server/streaming.py).
+// &read_stream=1: also send the read while it is written (read_partial frames),
+// from the "stream reads" switch, remembered in this browser only.
+const _STREAM_KEY = "emtext.streamReads";
+const streamReads = () => { try { return localStorage.getItem(_STREAM_KEY) === "1"; } catch { return false; } };
+const wsUrl = () => `${WS_SCHEME}//${location.host}/stream?partial=1` +
+  (streamReads() ? "&read_stream=1" : "");
 
 let ws = null;
 let capturing = false;      // is the mic actively streaming?
@@ -285,7 +345,7 @@ function setState(text) { el("state").textContent = text; }
 
 function connect() {
   clearTimeout(reconnectTimer);
-  ws = new WebSocket(WS_URL);
+  ws = new WebSocket(wsUrl());
   ws.binaryType = "arraybuffer";
 
   ws.onopen = () => {
@@ -303,6 +363,17 @@ function connect() {
   ws.onerror = () => ws && ws.close();
 }
 
+// The "stream reads" switch: remembered per browser, applied by reconnecting
+// (the server reads the choice from the websocket URL).
+{
+  const box = el("stream-reads");
+  box.checked = streamReads();
+  box.addEventListener("change", () => {
+    try { localStorage.setItem(_STREAM_KEY, box.checked ? "1" : "0"); } catch {}
+    if (ws) ws.close();          // onclose reconnects with the new URL
+  });
+}
+
 function handleMessage(msg) {
   switch (msg.type) {
     case "ready":
@@ -314,11 +385,17 @@ function handleMessage(msg) {
       addTranscript(msg.id, msg.transcript, msg.speaker);
       break;
     case "read":
-      addRead(msg.id, msg.tone, msg.read, msg.voice, msg.speaker);
+      addRead(msg.id, msg.tone, msg.read, msg.voice, msg.speaker, msg.confidence, msg.emotion);
       setState("listening");
       break;
     case "saved":
       markSaved(msg.id, msg.ok, msg.error);
+      break;
+    case "partial":
+      showPartial(msg.text);
+      break;
+    case "read_partial":
+      showReadPartial(msg.id, msg.emotion, msg.read);
       break;
     // Unknown types are ignored on purpose: the protocol is additive.
   }
@@ -363,6 +440,24 @@ function whoChip(speaker) {
   return chip;
 }
 
+// The live line: what is being said right now, from the streaming recognizer.
+// One element, always at the top of the (newest-first) feed, replaced on every `partial` frame and
+// emptied when a sentence is handed out (its utterance then appears above it).
+function showPartial(text) {
+  let node = document.getElementById("partial");
+  if (!text) { if (node) node.remove(); return; }
+  if (!node) {
+    const emptyState = feed.querySelector(".empty");
+    if (emptyState) emptyState.remove();
+    node = document.createElement("div");
+    node.id = "partial";
+    node.className = "entry partial";
+    node.innerHTML = `<div class="transcript"></div>`;
+  }
+  node.querySelector(".transcript").textContent = text;
+  feed.prepend(node);              // newest-first, so the live line sits on top
+}
+
 function addTranscript(id, transcript, speaker) {
   const emptyState = feed.querySelector(".empty");
   if (emptyState) emptyState.remove();
@@ -382,17 +477,90 @@ function addTranscript(id, transcript, speaker) {
   // audio stages already ran before this frame was sent.
   node.dataset.t0 = String(performance.now());
   feed.prepend(node);          // newest-first
+  const live = document.getElementById("partial");
+  if (live) feed.prepend(live); // the live line stays above the newest entry
   entries.set(id, node);
 }
 
-function addRead(id, tone, read, voice, speaker) {
+// How sure the server was, rendered as weight rather than as a number the
+// listener has to interpret: high reads as before; medium is de-emphasised;
+// low is suppressed behind a "not sure" chip and revealed on click. The
+// research behind this (RESEARCH.md §6.5): a hedged reading is followed less
+// anyway, so omission at least does not spend the listener's attention.
+const CONF_TEXT = {medium: "less sure", low: "not sure"};
+
+function applyConfidence(node, confidence) {
+  const well = node.querySelector(".read");
+  if (!well || !confidence || !confidence.level) return;
+  const lvl = confidence.level;
+  well.classList.add(`c-${lvl}`);
+  if (lvl === "high") return;
+  const chip = document.createElement("span");
+  chip.className = "conf " + lvl;
+  chip.textContent = CONF_TEXT[lvl] || lvl;
+  const why = (confidence.reasons || []).join("; ");
+  chip.title = why ? `${why} (${Number(confidence.score).toFixed(2)})`
+                   : `confidence ${Number(confidence.score).toFixed(2)}`;
+  well.insertBefore(chip, well.querySelector(".read-text"));
+  if (lvl === "low") {
+    // Hidden, not gone: one click shows the read at medium weight.
+    well.classList.add("hidden");
+    well.addEventListener("click", () => well.classList.remove("hidden"), {once: true});
+  }
+}
+
+// A read still being written (read_partial, only with "stream reads" on). It
+// only fills the pending row: colour as soon as the emotion is known, then the
+// words as they come. The `read` frame that follows replaces all of it and is
+// the only one that applies confidence, so a low-confidence read shows here
+// briefly and is then hidden as usual.
+function showReadPartial(id, emotion, read) {
+  const node = entries.get(id);
+  const txt = node && node.querySelector(".read-text");
+  if (!txt || !(txt.classList.contains("pending") || txt.classList.contains("streaming"))) return;
+  if (emotion) node.className = `entry e-${emotion}`;
+  if (read) {
+    txt.classList.replace("pending", "streaming");
+    txt.textContent = read;
+  }
+}
+
+function addRead(id, tone, read, voice, speaker, confidence, emotion) {
   const node = entries.get(id);
   if (!node) return;
-  node.className = `entry t-${tone}`;          // recolor by tone
+  // The headline is the emotion (the voice model's label, as adjusted by the
+  // interpreter); colour by it. An older server without the field still
+  // colours by tone, so nothing goes grey on a version mismatch.
+  const label = emotion && emotion.label;
+  node.className = label ? `entry e-${label}` : `entry t-${tone}`;
   const txt = node.querySelector(".read-text");
   if (!txt) return;                             // a "you" entry has no read row
-  txt.classList.remove("pending");
+  txt.classList.remove("pending", "streaming");
   txt.textContent = read;
+  const well = node.querySelector(".read");
+  if (label) {
+    const emo = document.createElement("span");
+    emo.className = "emo";
+    emo.textContent = label;
+    if (emotion.adjusted && emotion.voice) {
+      emo.textContent += " *";
+      emo.title = `the voice model said "${emotion.voice}"; the interpreter moved it on the words`;
+    } else if (emotion.voice) {
+      emo.title = "the voice model's label, kept by the interpreter";
+    } else {
+      emo.title = "from the words alone (no voice reading)";
+    }
+    well.insertBefore(emo, txt);
+  }
+  // Tone only earns a chip when it says something the emotion cannot:
+  // sarcasm, or a line the interpreter could not settle.
+  if (tone === "sarcastic" || tone === "mixed") {
+    const tag = document.createElement("span");
+    tag.className = `tone-tag ${tone}`;
+    tag.textContent = tone;
+    well.insertBefore(tag, txt);
+  }
+  applyConfidence(node, confidence);
   // The utterance frame normally carried the chip already; add it here only
   // if the label arrived on the read alone.
   if (speaker && !node.querySelector(".who")) {
@@ -421,15 +589,24 @@ function addRead(id, tone, read, voice, speaker) {
   const line = document.createElement("div");
   line.className = "voice";
 
-  const label = document.createElement("span");
-  label.className = "label";
-  label.textContent = "voice";
-  line.appendChild(label);
+  // Not `label`: that name already holds the headline emotion above, and a
+  // second `const label` in this function was a SyntaxError that stopped the
+  // whole page from running (2026-09-22 to 2026-11-26).
+  const vlabel = document.createElement("span");
+  vlabel.className = "label";
+  vlabel.textContent = "voice";
+  line.appendChild(vlabel);
 
   if (voice.emotion) {
     const chip = document.createElement("span");
     chip.className = "chip";
     chip.textContent = voice.emotion;
+    // The SER model's own probability for that label, when the server sends
+    // it. A hint's weight, shown next to the hint.
+    if (typeof voice.confidence === "number") {
+      chip.textContent += ` ${voice.confidence.toFixed(2)}`;
+      chip.title = "how sure the speech-emotion model was of this label";
+    }
     line.appendChild(chip);
   }
 

@@ -264,7 +264,13 @@ function showState(s) {
 
 async function refresh() {
   try { showState(await api("/api/speaker")); }
-  catch (e) { el("state").innerHTML = `<span class="warn">cannot reach the server: ${e.message}</span>`; }
+  catch (e) {
+    // textContent: e.message is a server/network string, not markup.
+    const w = document.createElement("span");
+    w.className = "warn";
+    w.textContent = `cannot reach the server: ${e.message}`;
+    el("state").replaceChildren(w);
+  }
 }
 
 // ----- capture: getUserMedia -> AudioWorklet -> 16 kHz int16 --------------------

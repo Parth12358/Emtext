@@ -21,7 +21,23 @@ namespace {
   uint32_t       lastVoiced = 0;
   bool           gateOpen = false;
   bool           paused = false;
-  const uint32_t HANGOVER_MS = 500;    // keep transmitting after the last voiced chunk
+  // Keep transmitting this long after the last voiced chunk. Must exceed the server's
+  // END_SILENCE_MS (650) so the server's own VAD closes the utterance on real audio. At 500
+  // it never saw 650 ms of quiet and closed on CLIENT_GAP_MS instead (500 + 400 = ~900 ms
+  // after speech ended); 800 lets it close at ~650 (docs/status/TODO.md, client gap).
+  const uint32_t HANGOVER_MS = 800;
+
+  // Pre-roll: the chunks just before the gate opened, sent first when it opens. The chunk
+  // that crosses the floor used to be the first one sent, so a soft first syllable was cut
+  // and the server's PRE_ROLL_MS (240) had nothing before it to keep. ~192 ms = 3 chunks at
+  // the default 64 ms; capped at PREROLL_MAX chunks for larger chunk sizes.
+  const uint32_t PREROLL_MS  = 192;
+  const size_t   PREROLL_MAX = 4;
+  int16_t*       pre = nullptr;        // PREROLL_MAX chunk slots (copies, the mic ring is reused)
+  size_t         preSlots = 0;         // slots in use for this chunk size
+  size_t         preHead = 0, preCount = 0;
+
+  void preClear() { preHead = 0; preCount = 0; }
 
   void (*cbChunk)(const int16_t*, size_t) = nullptr;
 
@@ -48,6 +64,7 @@ namespace {
     uint32_t now = millis();
     int floor = config::get().energyFloor;
     if (lastRms >= floor) lastVoiced = now;
+    bool wasOpen = gateOpen;
     gateOpen = (lastVoiced != 0) && (now - lastVoiced <= HANGOVER_MS);
 
 #if AUDIO_ENERGY_SERIAL
@@ -62,8 +79,23 @@ namespace {
     }
 #endif
 
-    // Only emit while the gate is open (voiced or within the hangover window).
-    if (gateOpen && cbChunk) cbChunk(s, n);
+    // Only emit while the gate is open (voiced or within the hangover window). On the
+    // opening edge the pre-roll goes first, oldest chunk first, so the server gets the
+    // audio in order. While closed, the chunk is kept as pre-roll instead.
+    if (gateOpen) {
+      if (!wasOpen && cbChunk) {
+        for (size_t i = 0; i < preCount; i++) {
+          size_t slot = (preHead + preSlots - preCount + i) % preSlots;
+          cbChunk(pre + slot * CHUNK, CHUNK);
+        }
+      }
+      preClear();
+      if (cbChunk) cbChunk(s, n);
+    } else if (preSlots && n == CHUNK) {
+      memcpy(pre + preHead * CHUNK, s, n * sizeof(int16_t));
+      preHead = (preHead + 1) % preSlots;
+      if (preCount < preSlots) preCount++;
+    }
   }
 }
 
@@ -78,6 +110,12 @@ void audio::begin() {
     ring[i] = (int16_t*)heap_caps_malloc(CHUNK * sizeof(int16_t), MALLOC_CAP_8BIT);
     if (!ring[i]) LOG_ERR("audio: chunk buffer %d alloc failed", i);
   }
+  preSlots = (PREROLL_MS + config::get().chunkMs - 1) / config::get().chunkMs;
+  if (preSlots > PREROLL_MAX) preSlots = PREROLL_MAX;
+  pre = (int16_t*)heap_caps_malloc(preSlots * CHUNK * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+  if (!pre) pre = (int16_t*)heap_caps_malloc(preSlots * CHUNK * sizeof(int16_t), MALLOC_CAP_8BIT);
+  if (!pre) { preSlots = 0; LOG_WARN("audio: pre-roll alloc failed -- sending without it"); }
+  preClear();
   M5.Speaker.end();               // mic and speaker share the I2S pins
   auto mcfg = M5.Mic.config();
   mcfg.sample_rate   = 16000;
@@ -108,6 +146,7 @@ void audio::setPaused(bool on) {
   if (on) {
     M5.Mic.end();                 // truly stop listening -- privacy, not just a flag
     gateOpen = false; lastRms = 0;
+    preClear();                   // nothing from before the pause may lead the next utterance
     LOG_INFO("audio: mic stopped (paused)");
   } else {
     M5.Speaker.end();

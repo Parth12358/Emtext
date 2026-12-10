@@ -52,10 +52,15 @@ _latencies: dict[str, deque[float]] = {
     "speaker": deque(maxlen=_WINDOW),
 }
 _tones: Counter[str] = Counter()
-_emotions: Counter[str] = Counter()
+_emotions: Counter[str] = Counter()   # what the voice model said
+_shown: Counter[str] = Counter()      # what the listener saw (after the interpreter's adjustment)
 # Speaker-id labels (user / other / mixed / unknown). "user" lines never reach
 # record_utterance -- they get no read -- so they are counted here instead.
 _speakers: Counter[str] = Counter()
+# Confidence of the reads (server/confidence.py): how many landed in each
+# level, and a rolling window of scores for the mean the dashboard shows.
+_confidence_levels: Counter[str] = Counter()
+_confidence_scores: deque[float] = deque(maxlen=_WINDOW)
 _recent: deque[dict] = deque(maxlen=40)
 _connections_active = 0
 
@@ -163,10 +168,16 @@ def record_utterance(
     voice: dict | None,
     offline: bool,
     speaker: str | None = None,
+    confidence: dict | None = None,
+    emotion: str | None = None,
 ) -> None:
     """One completed utterance, start to finish."""
     with _lock:
         _counters["utterances"] += 1
+        if confidence:
+            _confidence_levels[confidence.get("level") or "?"] += 1
+            if isinstance(confidence.get("score"), (int, float)):
+                _confidence_scores.append(float(confidence["score"]))
         if offline:
             _counters["llm_offline"] += 1
         _latencies["whisper"].append(whisper_s)
@@ -178,13 +189,17 @@ def record_utterance(
             _tones[tone] += 1
         if voice and voice.get("emotion"):
             _emotions[voice["emotion"]] += 1
+        if emotion:
+            _shown[emotion] += 1
         _recent.appendleft({
             "t": time.time(),
             "transcript": transcript,
             "tone": tone,
+            "emotion": emotion,
             "read": read,
             "voice": voice,
             "speaker": speaker,
+            "confidence": confidence,
             "whisper_s": round(whisper_s, 3),
             "ser_s": round(ser_s, 3),
             "cpu_stage_s": round(cpu_stage_s, 3),
@@ -234,7 +249,13 @@ def pipeline_stats() -> dict:
             "latency": {k: _summary(v) for k, v in _latencies.items()},
             "tones": dict(_tones),
             "emotions": dict(_emotions),
+            "shown": dict(_shown),
             "speakers": dict(_speakers),
+            "confidence": {
+                "levels": dict(_confidence_levels),
+                "mean": round(statistics.mean(_confidence_scores), 3) if _confidence_scores else None,
+                "n": len(_confidence_scores),
+            },
             "recent": list(_recent),
         }
 
@@ -353,9 +374,25 @@ def _poll_gpu_once() -> dict:
     }
 
 
+# Demand-driven: each poll launches powershell.exe (2.8 s wall, ~0.8 CPU-s,
+# ~130 MB), and polling every ~8 s whether or not anyone looked cost ~2.4
+# CPU-hours a day (docs/reports/server-resources.md). So the thread only polls
+# while the dashboard has asked within _GPU_IDLE_S, and otherwise sleeps on an
+# Event until gpu_wanted() wakes it.
+_GPU_IDLE_S = 60.0
+_gpu_last_wanted = 0.0
+_gpu_wake = threading.Event()
+
+
 def _gpu_loop(interval: float) -> None:
     global _gpu_cache
     while True:
+        if time.monotonic() - _gpu_last_wanted > _GPU_IDLE_S:
+            # Nobody is looking. Park until a dashboard poll wakes us; the
+            # cached value stays readable, so the next poll is never blocked.
+            _gpu_wake.clear()
+            _gpu_wake.wait()
+            continue
         result = _poll_gpu_once()
         _gpu_cache = result
         # Back off hard if it is not going to work, rather than spawning a
@@ -370,6 +407,18 @@ def start_gpu_poller(interval: float = 5.0) -> None:
         return
     _gpu_thread = threading.Thread(target=_gpu_loop, args=(interval,), daemon=True)
     _gpu_thread.start()
+
+
+def gpu_wanted() -> None:
+    """Note that someone is reading GPU stats; starts or wakes the poller.
+
+    Called from the dashboard's stats route. Cheap and non-blocking: it never
+    waits for a sample, it only makes sure one is on the way.
+    """
+    global _gpu_last_wanted
+    _gpu_last_wanted = time.monotonic()
+    start_gpu_poller()
+    _gpu_wake.set()
 
 
 def gpu_stats() -> dict:

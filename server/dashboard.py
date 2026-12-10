@@ -37,7 +37,8 @@ from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from . import clips, config, metrics, ser, speaker, transcriber
+from . import clips, config, metrics, prompt_store, ser, speaker, transcriber, translog, tuning
+from .interpreter import SYSTEM_PROMPT, load_options
 from .segmenter import Segmenter
 
 log = logging.getLogger(__name__)
@@ -130,6 +131,9 @@ async def stats(request: Request,
                 x_auth_token: str | None = Header(None)) -> dict:
     """Everything the dashboard polls: pipeline, system, GPU, models, config."""
     _require_token(token, x_auth_token)
+    # Someone is watching: keep the (expensive) GPU poller running. Returns at
+    # once; this response serves whatever sample is cached.
+    metrics.gpu_wanted()
 
     client: httpx.AsyncClient = request.app.state.http
     ps = await _ollama(client, "/api/ps")
@@ -177,6 +181,9 @@ async def stats(request: Request,
             "speaker_enrolled": speaker.profile.count,
             "speaker_min_enroll": config.SPEAKER_MIN_ENROLL,
             "speaker_ready": speaker.available() and speaker.profile.ready(),
+            # The running transcript log (server/translog.py): what is being
+            # retained and how much, so nobody is surprised by it later.
+            "transcript_log": translog.stats(),
             "speech_rms": config.SPEECH_RMS,
             "end_silence_ms": config.END_SILENCE_MS,
             "min_utterance_ms": config.MIN_UTTERANCE_MS,
@@ -207,6 +214,7 @@ async def models(request: Request,
             "family": details.get("family"),
             "parameter_size": details.get("parameter_size"),
             "quantization": details.get("quantization_level"),
+            "note": config.MODEL_NOTES.get(m.get("name")),
         })
     out.sort(key=lambda m: m["size_gb"])
     return {"reachable": True, "models": out, "selected": config.OLLAMA_MODEL}
@@ -250,11 +258,14 @@ async def select_model(body: SelectRequest, request: Request,
         # which reads as "this model is slow" rather than "it did not fit".
         await _ollama(client, "/api/generate",
                       json={"model": previous, "keep_alive": 0, "prompt": "",
-                            "stream": False})
+                            "stream": False, "options": load_options()})
         t0 = time.perf_counter()
         warm = await _ollama(client, "/api/generate",
                              json={"model": body.model, "prompt": "hi",
-                                   "stream": False, "keep_alive": -1})
+                                   "stream": False, "keep_alive": -1,
+                                   # same load options as the interpreter, or
+                                   # its first read reloads what we just warmed
+                                   "options": load_options()})
         warmed = round(time.perf_counter() - t0, 2)
         if "_error" in warm:
             log.warning("dashboard: warm-up of %s failed: %s", body.model, warm["_error"])
@@ -287,7 +298,8 @@ async def evict(body: EvictRequest, request: Request,
         await _require_pulled(client, body.model)
     result = await _ollama(client, "/api/generate",
                            json={"model": body.model, "keep_alive": 0,
-                                 "prompt": "", "stream": False})
+                                 "prompt": "", "stream": False,
+                                 "options": load_options()})
     if "_error" in result:
         raise HTTPException(status_code=503, detail=result["_error"])
     log.info("dashboard: evicted %s from VRAM", body.model)
@@ -313,7 +325,7 @@ async def list_clips(token: str | None = Query(None),
     items = await loop.run_in_executor(None, clips.list_clips)
     return {
         "clips": items,
-        "dir": str(Path(config.CLIPS_DIR).resolve()),
+        "dir": str(clips.directory().resolve()),
         "max": config.CLIPS_MAX_FILES,
         "enabled": config.CLIPS_ENABLED,
     }
@@ -512,7 +524,12 @@ async def select_asr(body: AsrSelectRequest,
     global _asr_task, _last_asr_op
     _require_token(token, x_auth_token)
     key = body.model
-    if key not in transcriber.CATALOG and not (key.startswith("whisper:") and len(key) > 8):
+    # Only catalogue keys over the wire. `spec_for()` still accepts
+    # `whisper:<anything>` for the startup WHISPER_MODEL back-compat, but a
+    # request body is attacker-controlled and must not reach faster-whisper or
+    # the log line raw. The current key is allowed so a config-selected custom
+    # Whisper can be re-selected without a restart.
+    if key not in transcriber.CATALOG and key != transcriber.current_key():
         raise HTTPException(status_code=400, detail="unknown ASR model key")
     async with _asr_lock:
         if _asr_task is not None and not _asr_task.done():
@@ -539,3 +556,116 @@ async def select_asr(body: AsrSelectRequest,
     # "loading" rather than the stale previous state.
     await asyncio.sleep(0.05)
     return {"requested": key, "status": transcriber.status(), "persisted": False}
+
+
+# ---------------------------------------------------------------------------
+# Transcript log switches (server/translog.py)
+# ---------------------------------------------------------------------------
+# Runtime only, not persisted -- the same rule as the model switches -- and off
+# by default because with audio on it retains other people's speech. The
+# dashboard card is the intended way to turn it on for a session.
+
+class TranslogRequest(BaseModel):
+    enabled: bool | None = None
+    fields: dict[str, bool] | None = None
+
+
+@router.get("/translog")
+async def translog_state(token: str | None = Query(None),
+                         x_auth_token: str | None = Header(None)) -> dict:
+    """Current switches plus what is on disk."""
+    _require_token(token, x_auth_token)
+    return {**translog.stats(), "available_fields": list(translog.FIELDS), "persisted": False}
+
+
+@router.post("/translog")
+async def translog_set(body: TranslogRequest,
+                       token: str | None = Query(None),
+                       x_auth_token: str | None = Header(None)) -> dict:
+    """Switch the log, or individual fields, on or off for this process."""
+    _require_token(token, x_auth_token)
+    translog.set_options(body.enabled, body.fields)
+    log.info("dashboard: transcript log -> %s", translog.options())
+    return {**translog.stats(), "available_fields": list(translog.FIELDS), "persisted": False}
+
+
+# ---------------------------------------------------------------------------
+# Emotion weights (server/tuning.py)
+# ---------------------------------------------------------------------------
+# Runtime only, not persisted, like the switches above. Only the keys in
+# tuning.KNOBS are accepted, each clamped to its range, so this cannot write an
+# arbitrary config attribute.
+
+class TuningRequest(BaseModel):
+    values: dict[str, float | int | bool] | None = None
+    preset: str | None = None
+    reset: bool = False
+
+
+@router.get("/tuning")
+async def tuning_state(token: str | None = Query(None),
+                       x_auth_token: str | None = Header(None)) -> dict:
+    _require_token(token, x_auth_token)
+    return tuning.state()
+
+
+@router.post("/tuning")
+async def tuning_set(body: TuningRequest,
+                     token: str | None = Query(None),
+                     x_auth_token: str | None = Header(None)) -> dict:
+    """Set some knobs (validated as a batch), or reset all to their defaults."""
+    _require_token(token, x_auth_token)
+    if body.reset:
+        out = tuning.reset()
+    elif body.preset is not None:
+        try:
+            out = tuning.apply_preset(body.preset)
+        except KeyError:
+            raise HTTPException(400, "unknown preset") from None
+    else:
+        try:
+            out = tuning.set_values(body.values or {})
+        except KeyError as exc:
+            raise HTTPException(400, f"unknown knob {exc.args[0]!r}") from None
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from None
+    log.info("dashboard: emotion weights -> %s", tuning.snapshot() or "defaults")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Interpreter system prompt (server/prompt_store.py)
+# ---------------------------------------------------------------------------
+# The ONE dashboard setting that is persisted, because the point is to keep an
+# edited prompt. Applies to the next read on every connection. The built-in
+# SYSTEM_PROMPT is never modified, only overridden.
+
+class PromptRequest(BaseModel):
+    text: str | None = None
+    reset: bool = False
+
+
+@router.get("/prompt")
+async def prompt_state(token: str | None = Query(None),
+                       x_auth_token: str | None = Header(None)) -> dict:
+    _require_token(token, x_auth_token)
+    return prompt_store.state(SYSTEM_PROMPT)
+
+
+@router.post("/prompt")
+async def prompt_set(body: PromptRequest,
+                     token: str | None = Query(None),
+                     x_auth_token: str | None = Header(None)) -> dict:
+    """Save a custom system prompt (to disk), or go back to the built-in one."""
+    _require_token(token, x_auth_token)
+    loop = asyncio.get_running_loop()
+    if body.reset or body.text is None:
+        await loop.run_in_executor(None, prompt_store.reset)
+    else:
+        try:
+            await loop.run_in_executor(None, prompt_store.save, body.text, SYSTEM_PROMPT)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except OSError as exc:
+            raise HTTPException(500, f"could not save: {exc}") from None
+    return prompt_store.state(SYSTEM_PROMPT)

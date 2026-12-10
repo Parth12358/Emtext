@@ -66,6 +66,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import time
 from pathlib import Path
@@ -81,6 +82,10 @@ LABELS = ("user", "other", "mixed", "unknown")
 # CAM++ needs a little audio to say anything. Below this the fbank frontend can
 # emit zero frames and the embedding is garbage.
 _MIN_SAMPLES = int(0.4 * config.SAMPLE_RATE)
+
+# The profile default is relative ("models/speaker_user.json"); resolve it against
+# the project root, like clips/logs/prompts/ASR models, not the process cwd.
+_ROOT = Path(__file__).resolve().parent.parent
 
 _model = None
 _lock = threading.Lock()   # funasr models are not documented thread-safe
@@ -235,12 +240,18 @@ class Profile:
     Persisted as JSON at SPEAKER_PROFILE_PATH -- embeddings only, so the file is
     a few KB and contains nothing a person could listen to. Loaded once at
     startup; `add()` and `clear()` write through immediately, so a restart
-    never loses an enrolment. Not thread-safe by design: it is only mutated
-    from dashboard routes, which run on the event loop.
+    never loses an enrolment.
+
+    Thread-safe: enrolment runs in the executor (`dashboard._enrol_blocking`),
+    identification reads the centroid from executor threads, and `clear()` runs
+    on the event loop. A lock serialises those, and the write goes through a
+    temp file + os.replace so a crash mid-save cannot corrupt the profile.
     """
 
     def __init__(self, path: str | None = None) -> None:
-        self.path = Path(path or config.SPEAKER_PROFILE_PATH)
+        self._lock = threading.RLock()
+        p = Path(path or config.SPEAKER_PROFILE_PATH)
+        self.path = p if p.is_absolute() else _ROOT / p
         self.embeddings: list[np.ndarray] = []
         self.centroid: np.ndarray | None = None
         self.updated_at: float | None = None
@@ -250,22 +261,28 @@ class Profile:
 
     def load(self) -> None:
         """Read the profile if present. A corrupt file means 'no profile', not a crash."""
-        self.embeddings, self.centroid, self.updated_at = [], None, None
-        try:
-            if not self.path.is_file():
-                return
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-            embs = [np.asarray(e, dtype=np.float32) for e in data.get("embeddings", [])]
-            self.embeddings = [_unit(e) for e in embs if e.ndim == 1 and e.size > 0]
-            self.updated_at = data.get("updated_at")
-            self._recompute()
-        except Exception as exc:  # noqa: BLE001
-            log.warning("could not read speaker profile %s (%s); treating as absent",
-                        self.path, exc)
-            self.embeddings, self.centroid = [], None
+        with self._lock:
+            self.embeddings, self.centroid, self.updated_at = [], None, None
+            try:
+                if not self.path.is_file():
+                    return
+                data = json.loads(self.path.read_text(encoding="utf-8"))
+                embs = [np.asarray(e, dtype=np.float32) for e in data.get("embeddings", [])]
+                self.embeddings = [_unit(e) for e in embs if e.ndim == 1 and e.size > 0]
+                self.updated_at = data.get("updated_at")
+                self._recompute()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("could not read speaker profile %s (%s); treating as absent",
+                            self.path, exc)
+                self.embeddings, self.centroid = [], None
 
     def save(self) -> bool:
-        """Write through. Returns False (and logs) rather than raising."""
+        """Write through atomically. Returns False (and logs) rather than raising."""
+        with self._lock:
+            return self._save_locked()
+
+    def _save_locked(self) -> bool:
+        """Caller holds `_lock`."""
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self.updated_at = time.time()
@@ -275,7 +292,11 @@ class Profile:
                 "updated_at": self.updated_at,
                 "embeddings": [e.round(6).tolist() for e in self.embeddings],
             }
-            self.path.write_text(json.dumps(payload), encoding="utf-8")
+            # Atomic: a crash mid-write leaves the previous profile intact, not a
+            # half-written JSON file that load() would discard as corrupt.
+            tmp = self.path.with_name(self.path.name + ".tmp")
+            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(tmp, self.path)
             return True
         except Exception as exc:  # noqa: BLE001
             log.warning("could not write speaker profile %s (%s)", self.path, exc)
@@ -285,28 +306,31 @@ class Profile:
 
     def add(self, embeddings: list[np.ndarray]) -> int:
         """Add enrolment embeddings (one per enrolled utterance) and persist."""
-        added = 0
-        for e in embeddings:
-            if e is None:
-                continue
-            self.embeddings.append(_unit(np.asarray(e, dtype=np.float32).reshape(-1)))
-            added += 1
-        if added:
-            self._recompute()
-            self.save()
-        return added
+        with self._lock:
+            added = 0
+            for e in embeddings:
+                if e is None:
+                    continue
+                self.embeddings.append(_unit(np.asarray(e, dtype=np.float32).reshape(-1)))
+                added += 1
+            if added:
+                self._recompute()
+                self._save_locked()
+            return added
 
     def clear(self) -> None:
         """Forget the voiceprint entirely, including the file on disk."""
-        self.embeddings, self.centroid, self.updated_at = [], None, None
-        try:
-            self.path.unlink()
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            log.warning("could not delete speaker profile %s (%s)", self.path, exc)
+        with self._lock:
+            self.embeddings, self.centroid, self.updated_at = [], None, None
+            try:
+                self.path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                log.warning("could not delete speaker profile %s (%s)", self.path, exc)
 
     def _recompute(self) -> None:
+        """Caller holds `_lock`."""
         if self.embeddings:
             self.centroid = _unit(np.mean(np.stack(self.embeddings), axis=0))
         else:
@@ -316,16 +340,31 @@ class Profile:
 
     @property
     def count(self) -> int:
-        return len(self.embeddings)
+        with self._lock:
+            return len(self.embeddings)
 
     def ready(self) -> bool:
         """Enough enrolment to trust a match (SPEAKER_MIN_ENROLL)."""
-        return self.centroid is not None and self.count >= config.SPEAKER_MIN_ENROLL
+        with self._lock:
+            return (self.centroid is not None
+                    and len(self.embeddings) >= config.SPEAKER_MIN_ENROLL)
+
+    def match_centroid(self) -> np.ndarray | None:
+        """The centroid if the profile is ready, else None -- one atomic read.
+
+        `identify()` used to call `ready()` and then read `.centroid`; a concurrent
+        `clear()` or `add()` could change it between the two.
+        """
+        with self._lock:
+            if self.centroid is None or len(self.embeddings) < config.SPEAKER_MIN_ENROLL:
+                return None
+            return self.centroid
 
     def similarity(self, emb: np.ndarray) -> float:
-        if self.centroid is None:
-            return -1.0
-        return float(np.dot(self.centroid, emb))
+        with self._lock:
+            if self.centroid is None:
+                return -1.0
+            return float(np.dot(self.centroid, emb))
 
 
 # One profile per server: this is a single-user device. Reading the (tiny)
@@ -342,18 +381,35 @@ class Session:
     instead of against a bare threshold -- the ~7-point win from docs/status/TODO.md. It is
     a property of the conversation, not of the user, so it is never persisted
     and resets with the connection.
+
+    Thread-safe: one connection can have several utterance and live-split tasks
+    in the executor calling `identify()` at once, all sharing this session.
     """
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._sum: np.ndarray | None = None
         self._n = 0
         self.counts: dict[str, int] = {k: 0 for k in LABELS}
 
     @property
     def partner(self) -> np.ndarray | None:
-        return _unit(self._sum) if self._sum is not None and self._n else None
+        with self._lock:
+            return _unit(self._sum) if self._sum is not None and self._n else None
 
     def update_partner(self, windows: list[np.ndarray]) -> None:
+        with self._lock:
+            self._update_partner_locked(windows)
+
+    def record(self, label: str, windows: list[np.ndarray] | None = None) -> None:
+        """One identify() result: bump the label counter and feed the partner centroid."""
+        with self._lock:
+            self.counts[label] = self.counts.get(label, 0) + 1
+            if label == "other" and windows:
+                self._update_partner_locked(windows)
+
+    def _update_partner_locked(self, windows: list[np.ndarray]) -> None:
+        """Caller holds `_lock`."""
         for w in windows:
             self._sum = w.copy() if self._sum is None else self._sum + w
             self._n += 1
@@ -406,7 +462,10 @@ def identify(audio: np.ndarray, session: Session | None = None) -> dict | None:
     enrolled yet, audio too short, or inference failed -- and the caller must
     treat that as today's behaviour (interpret the line). Never raises.
     """
-    if _model is None or not profile.ready():
+    if _model is None:
+        return None
+    user = profile.match_centroid()
+    if user is None:
         return None
     if audio is None or audio.size < _MIN_SAMPLES:
         return None
@@ -415,11 +474,9 @@ def identify(audio: np.ndarray, session: Session | None = None) -> dict | None:
         if not windows:
             return None
         partner = session.partner if session is not None else None
-        label, frac, mean_cos = classify_windows(windows, profile.centroid, partner)
+        label, frac, mean_cos = classify_windows(windows, user, partner)
         if session is not None:
-            session.counts[label] = session.counts.get(label, 0) + 1
-            if label == "other":
-                session.update_partner(windows)
+            session.record(label, windows if label == "other" else None)
         return {
             "label": label,
             "score": round(frac, 3),

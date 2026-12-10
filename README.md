@@ -67,7 +67,7 @@ VRAM), not estimated.
 | stage | model | device | cost per utterance |
 |---|---|---|---|
 | VAD | energy segmenter | — | negligible |
-| transcription | Whisper `base` (int8) | CPU | ~0.24 s |
+| transcription | Parakeet TDT 0.6B v3 (int8, sherpa-onnx) | CPU | ~0.10 s |
 | speech emotion | `emotion2vec_plus_base` | CPU | ~0.12 s |
 | interpretation | `qwen3:14b` via Ollama | GPU | ~0.89 s |
 
@@ -90,6 +90,15 @@ before the SER swap.
   with playback and delete.
 - **`/remote.html`** — connection diagnostics plus a live VAD strip showing which
   audio frames cleared `SPEECH_RMS`, which is how segmentation gets tuned.
+- **A transcript log** (`logs/transcripts/`, gitignored), **off by default**: the
+  dashboard's "Transcript log" card switches it on for a session and picks what to
+  keep per utterance -- audio (the WAV), transcription, result (tone + read), voice,
+  speaker id, timings -- as one JSON line each, with a rolling cap on the audio. It
+  exists so the ASR choice can finally be made on this microphone and room instead
+  of synthetic speech: `python -m server.translog --export DIR` writes an
+  `experiments/asr/`-style set whose draft `.txt` references you correct by ear,
+  then `python -m eval.asr_eval --dir DIR` scores every backend on it. Ticking
+  `audio` retains other people's speech; the card says so.
 - **An eval suite** (`python -m eval.run_all`) scoring SER, ASR, the interpreter
   LLM, and the whole pipeline against RAVDESS. Results are committed under
   `eval/results/`.
@@ -107,12 +116,15 @@ before the SER swap.
 
 **Known rough edges** — see [docs/status/TODO.md](docs/status/TODO.md) for the detail:
 
-- **Segmentation needs tuning for real rooms.** `SPEECH_RMS` is an absolute
-  threshold; quiet speech is dropped and sentences split at soft consonants. The
-  VAD strip in `/remote.html` is the tool for this.
-- **Whisper `base` could be better.** `distil-small.en` matches `small`'s accuracy
-  for less CPU, but that was measured on clean synthetic speech, so it needs a
-  real-microphone comparison first.
+- **Segmentation is unverified on the pendant's mic.** The speech threshold now
+  tracks the room (`noise_floor × NOISE_MARGIN`, clamped to
+  `[SPEECH_RMS_MIN, SPEECH_RMS]`) and segments 10 of 10 RAVDESS test clips where a
+  fixed threshold dropped 5, but nobody has watched it in a real room yet. The VAD
+  strip in `/remote.html` shows the live floor and threshold for exactly that.
+- **The ASR default was chosen on synthetic speech.** Parakeet v3 replaced Whisper
+  `base` on the SAPI set (the same 6.0% WER at under half the cost, plus 25
+  languages), but that set cannot see noise robustness; a real-microphone
+  comparison is still owed.
 - The current SER backend supplies **no valence**; arousal and dominance are
   derived from its class distribution, and the mismatch rule is built on those
   two axes (valence is left to the LLM, which reads it from the words).
@@ -183,7 +195,7 @@ The first run also downloads the models, which are cached after that:
 
 | model | size | notes |
 |-------|------|-------|
-| Whisper `base` (faster-whisper) | ~150 MB | transcription, CPU |
+| Parakeet TDT 0.6B v3 (sherpa-onnx, int8) | ~640 MB | transcription, CPU. Fetched into `models/asr/` on first start; `ASR_MODEL=whisper:base` restores the old default |
 | `emotion2vec/emotion2vec_plus_base` | ~1.07 GB | speech emotion, CPU. Two thirds of that file is optimizer state inference never touches; `python -m eval.slim_ser_ckpt` writes a 355 MB copy under `models/` that `SER_MODEL_DIR` picks up automatically and saves ~1.4 GB of RAM |
 | CAM++ (`cam++`, via funasr) | ~27 MB | speaker id, CPU. Skipped with `SPEAKER_ENABLED=0` |
 
@@ -249,12 +261,31 @@ The server replies with TEXT JSON frames:
 {"type":"ready"}
 {"type":"status","state":"listening|heard|thinking"}
 {"type":"utterance","id":1,"transcript":"..."}
-{"type":"read","id":1,"tone":"positive|negative|neutral|sarcastic|mixed","read":"one line"}
+{"type":"read","id":1,"emotion":{"label":"neutral|happy|sad|angry|fearful|disgusted|surprised","voice":"...","adjusted":false},
+ "tone":"positive|negative|neutral|sarcastic|mixed","read":"one line"}
 {"type":"ping","t":1789794138.7}          // keepalive after WS_IDLE_PING_S (30 s) with no audio
 {"type":"pong","t":...}                   // reply to a client ping, `t` echoed untouched
 {"type":"saved","id":2,"ok":true,"clip":"20260918T230722_1_eb19"}   // reply to a save
 {"type":"saved","id":2,"ok":false,"error":"no audio"}
+{"type":"partial","text":"Or is that too much trouble for"}   // only on /stream?partial=1
+{"type":"read_partial","id":1,"emotion":"happy","tone":"positive","read":"genuinely pleased"}   // only on /stream?read_stream=1
 ```
+
+`partial` is the live line: what is being said right now, from the streaming
+recognizer (`server/streaming.py`), sent at most every `PARTIAL_MIN_INTERVAL_S`
+while someone talks and emptied (`"text":""`) as each sentence is handed out as an
+`utterance`. It is opt-in per connection with `?partial=1` (the browser client asks;
+the pendant does not yet), never carries an `id`, and is never followed by a `read`:
+the `utterance` that replaces it is. A client may ignore it entirely.
+
+`read_partial` is the read while the interpreter writes it: the LLM call is streamed
+and a frame goes out each time a field changes (`emotion` at ~40 ms, then `tone`, then
+`read` word by word; the whole read is ~0.13 s on the 0.6B student). Opt-in per
+connection with `?read_stream=1` (the browser client's "stream reads" switch). It
+carries the utterance's `id`, comes after its `utterance` and before its `read`, and
+never overtakes an earlier read. The `read` frame is still the answer: blend and
+confidence are applied only there, so a partial `emotion` can differ from the final
+one, and a low-confidence read shows here before the client hides it.
 
 Two **client → server** TEXT frames are accepted between the PCM frames. Any
 other JSON type is ignored, never fatal -- the protocol is additive:
@@ -266,8 +297,10 @@ other JSON type is ignored, never fatal -- the protocol is additive:
 ```
 
 `id` is the per-connection utterance counter (it restarts at 1 on every
-connection), so a `save` only makes sense for ids from the current socket. The
-server keeps the last `CLIP_RETENTION_N` (8) utterances or `CLIP_RETENTION_S`
+connection; a multi-sentence utterance is split after ASR and each sentence piece
+takes its own id, so one segmenter utterance can produce several utterance/read
+pairs), so a `save` only makes sense for ids from the current socket. The
+server keeps the last `CLIP_RETENTION_N` (24) utterances or `CLIP_RETENTION_S`
 (45 s) in memory per connection; a `save` naming something still retained
 concatenates that audio into one WAV under `clips/` with a JSON sidecar holding
 the transcripts, tones, reads, voice and speaker labels, and replies `saved`
@@ -288,17 +321,37 @@ Connect with `?vad=1` and the server also streams `vad` (~10/s: current RMS,
 threshold, state) and `vad_close` (why each utterance ended) frames for the
 diagnostics page. Normal clients and the pendant never ask for these.
 
-The `read` frame carries one **optional** field, `voice`, present only when SER
+The headline of a `read` is `emotion`: the voice model's label, in its own
+seven-word vocabulary, **as adjusted by the interpreter**. The SER is the
+primary source; the LLM starts from its label and moves it only when the words
+make it untenable (`adjusted: true`, with `voice` holding the label it started
+from). With SER off, `voice` is null and the label comes from the words alone;
+with the interpreter offline, the voice label ships untouched. `tone` stays for
+what an emotion cannot carry -- `sarcastic` and `mixed` -- and for older clients.
+
+The `read` frame also carries one **optional** field, `voice`, present only when SER
 produced a result (so it is absent when `SER_ENABLED=0`, when the model failed
 to load, or when that utterance couldn't be scored):
 
 ```jsonc
-{"type":"read","id":1,"tone":"sarcastic","read":"one line",
- "voice":{"emotion":"angry","valence":0.21,"arousal":0.65}}
+{"type":"read","id":1,"emotion":{"label":"angry","voice":"angry","adjusted":false},
+ "tone":"sarcastic","read":"one line",
+ "voice":{"emotion":"angry","confidence":0.77,"valence":0.21,"arousal":0.65,"dominance":0.7},
+ "speaker":{"label":"other","score":0.0},
+ "confidence":{"score":0.47,"level":"medium","reasons":["too short to read the voice"]}}
 ```
 
 `valence` runs 0 (negative) to 1 (positive); `arousal` runs 0 (calm) to 1
-(intense). Clients must treat `voice` — and each field inside it — as optional:
+(intense); `voice.confidence` is the emotion model's own probability for its
+label. `confidence` is **how sure the server is of the whole read**
+(`server/confidence.py`): a 0-1 score, a `level` clients render as weight (`high`
+as normal, `medium` de-emphasised, `low` suppressed behind a "not sure" marker in
+the browser and drawn faint on the pendant), and plain-language `reasons` for
+anything below high. The score starts from the interpreter's own token
+probability for the emotion it chose and is knocked down for a short utterance, an
+unclear voice, a doubtful transcript, two voices in one line, or a `mixed` tone;
+`(interpreter offline)` is always score 0. Clients must treat `voice`, `speaker`
+and `confidence` — and each field inside them — as optional:
 existing clients and firmware that ignore the key keep working unchanged, which
 is why it was added this way rather than as a new frame type.
 
@@ -331,7 +384,7 @@ variable of the same name. The ones you'll actually touch:
 
 | Env var             | Default | What it does |
 |---------------------|---------|--------------|
-| `SPEECH_RMS`        | 500     | Loudness (int16 RMS) needed to count a frame as speech. **Raise it** if a noisy room keeps triggering; **lower it** if quiet speech gets missed. |
+| `SPEECH_RMS`        | 500     | Ceiling of the adaptive speech threshold (int16 RMS); with `VAD_ADAPTIVE=0` it is the constant threshold. **Raise it** if a noisy room keeps triggering; the adaptive floor already handles quiet speech, so lower `SPEECH_RMS_MIN` rather than this if quiet speech is still missed. |
 | `END_SILENCE_MS`    | 650     | How much trailing quiet ends an utterance. Lower = snappier but may split sentences at pauses; higher = fewer splits but more lag. |
 | `MIN_UTTERANCE_MS`  | 350     | Utterances with less voiced audio than this are discarded as blips (coughs, taps). |
 | `MAX_UTTERANCE_MS`  | 15000   | Hard cap; force-cuts run-on audio so the buffer never grows without bound. |
@@ -371,10 +424,10 @@ name.
 | server | `PORT` (8000), `HOST` (`127.0.0.1`), `AUTH_TOKEN`, `ALLOW_NO_AUTH` | `HOST` is loopback on purpose: the tunnel reaches it there, and `0.0.0.0` adds a LAN entrance that bypasses the tunnel. With `AUTH_TOKEN` unset the server **refuses to start** on any non-loopback bind unless `ALLOW_NO_AUTH=1`. |
 | audio | `SAMPLE_RATE` (16000), `FRAME_MS` (30) | fixed by the wire protocol; named, not tunable in practice |
 | whisper | `WHISPER_MODEL` (`base`), `WHISPER_DEVICE` (`cpu`), `WHISPER_COMPUTE_TYPE` (`int8`), `WHISPER_LANGUAGE` (`en`) | |
-| interpreter | `OLLAMA_URL`, `OLLAMA_MODEL` (`qwen3:14b`), `CONTEXT_LINES` (12), `OLLAMA_TEMPERATURE` (0.2), `OLLAMA_NUM_PREDICT` (80), `OLLAMA_TIMEOUT_S` (30) | |
+| interpreter | `OLLAMA_URL`, `OLLAMA_MODEL` (`qwen3:14b`), `CONTEXT_LINES` (12), `OLLAMA_TEMPERATURE` (0.2), `OLLAMA_NUM_PREDICT` (80), `OLLAMA_TIMEOUT_S` (30), `OLLAMA_USE_MMAP` (off), `OLLAMA_NUM_CTX` (0 = Ollama's default), `CONTEXT_WARN_FRACTION` (0.85) | `OLLAMA_USE_MMAP` and `OLLAMA_NUM_CTX` are load-time options sent by every caller through `interpreter.load_options()`; mmap off saves ~8 GB of host RAM on Windows and loads 4x faster. A prompt within `CONTEXT_WARN_FRACTION` of the context logs a warning and counts `context_near_full`. See `docs/reports/server-resources.md`. |
 | SER | `SER_ENABLED`, `SER_MODEL`, `SER_BACKEND`, `SER_DEVICE`, `SER_MODEL_DIR`, `SER_REVISION`, `SER_MIN_CONFIDENCE`, `SER_TORCH_THREADS`, `VALENCE_LOW/HIGH` (0.4/0.6), `AROUSAL_LOW/HIGH` (0.4/0.6) | see [Speech emotion recognition](#speech-emotion-recognition). The gloss thresholds only matter on the MERaLiON backend; emotion2vec has no dimensions. |
 | speaker id | `SPEAKER_ENABLED` (true), `SPEAKER_MODEL` (`cam++`), `SPEAKER_DEVICE` (`cpu`), `SPEAKER_PROFILE_PATH` (`models/speaker_user.json`), `SPEAKER_MATCH_THRESHOLD` (0.45), `SPEAKER_USER_FRAC_LO/HI` (0.15/0.75), `SPEAKER_WINDOW_S` (1.0), `SPEAKER_HOP_S` (0.5), `SPEAKER_MIN_ENROLL` (3), `ENROLL_MAX_BYTES` (4 MiB) | the profile is embeddings only, never audio; `DELETE /api/speaker` forgets it |
-| clips | `CLIPS_ENABLED` (true), `CLIPS_DIR` (`clips`), `CLIP_RETENTION_N` (8), `CLIP_RETENTION_S` (45), `CLIPS_MAX_FILES` (200) | the retention ring is memory-only and dies with the connection; `CLIPS_MAX_FILES` stops a hostile client filling the disk one save at a time |
+| clips | `CLIPS_ENABLED` (true), `CLIPS_DIR` (`clips`), `CLIP_RETENTION_N` (24), `CLIP_RETENTION_S` (45), `CLIPS_MAX_FILES` (200) | the retention ring is memory-only and dies with the connection; `CLIPS_MAX_FILES` stops a hostile client filling the disk one save at a time |
 | keepalive | `WS_IDLE_PING_S` (30), `WS_KEEPALIVE_CHECK_S` (5), `VAD_TELEMETRY_INTERVAL_S` (0.1) | Cloudflare culls a proxied websocket after ~100 s idle |
 | exposure limits | `WS_AUTH_TIMEOUT_S` (5), `WS_MAX_MESSAGE_BYTES` (65536), `MAX_CONNECTIONS` (32), `MAX_INFLIGHT_UTTERANCES` (3), `WS_IDLE_CLOSE_S` (900), `WS_FLUSH_TIMEOUT_S` (8), `MODEL_SWITCH_COOLDOWN_S` (10) | each closes a measured amplification; a conforming client never approaches any of them |
 
@@ -421,7 +474,12 @@ transcript. It runs on CPU, like Whisper — the GPU stays reserved for the LLM.
 | `SER_MODEL`          | `emotion2vec/emotion2vec_plus_base` | Model id — see the table below. |
 | `SER_BACKEND`        | `auto`  | `auto` infers from the model name; force with `meralion` or `emotion2vec`. |
 | `SER_DEVICE`         | `cpu`   | Leave it — the Arc B580 is for Ollama. |
-| `SER_MIN_CONFIDENCE` | `0.4`   | Below this the interpreter is told the voice signal is weak and to trust the words instead. |
+| `SER_MIN_CONFIDENCE` | `0.4`   | Below this the interpreter is told the voice signal is weak and to trust the words instead, and the read's confidence is knocked down ("voice unclear"). The prompt text hardcodes "about 0.4"; change both together. |
+| `CONFIDENCE_HIGH` / `CONFIDENCE_LOW` | `0.9` / `0.6` | Level cut-offs for the read's confidence: at or above HIGH renders as normal, below LOW is suppressed. Measured on 280 RAVDESS clips: high 97% accurate, medium 83%, low 17%. Set them from `python -m eval.confidence_eval`, not by hand. |
+| `CONFIDENCE_PLATT_A` / `_B` | `1.0` / `0.0` | Platt scaling of the interpreter's tone probability. The fitted values gained nothing on RAVDESS (ECE 0.187 to 0.186), so the identity is shipped. |
+| `CONFIDENCE_PENALTY` | `0.7` | Multiplier applied per weak input (short utterance, unclear voice, doubtful transcript, two voices, mixed tone). |
+| `CONFIDENCE_MIN_VOICE_S` / `CONFIDENCE_MIN_ASR` | `1.5` / `0.35` | Voiced seconds below which the voice reading is distrusted; transcriber confidence below which the words are (0.35 is Whisper's own "failed segment" line). |
+| `OLLAMA_LOGPROBS` | `1` | Ask Ollama for token probabilities (needs 0.12.11+); off, the confidence score loses its base signal and says so. |
 | `SER_TORCH_THREADS`  | `0`     | `0` = torch's default. Raising it to your logical core count speeds up one SER pass but competes with Whisper; measure before changing. |
 | `SER_MODEL_DIR`      | `models/emotion2vec_plus_base_slim` | If this directory exists, load the slimmed checkpoint from it instead of the ModelScope cache. Build it with `python -m eval.slim_ser_ckpt`; worth ~1.4 GB of RAM, bit-identical output. |
 | `SER_REVISION`       | *(empty)* | Pin the MERaLiON backend to a hub commit (it executes downloaded code). Empty = the vetted revision in `ser.py`. |
@@ -489,7 +547,9 @@ python -m eval.bench              # all three models
 python -m eval.bench --skip-llm   # audio stages only (no Ollama needed)
 ```
 
-Measured on a 12-core CPU + Arc B580, `WHISPER_MODEL=base`, `qwen3:14b`:
+Measured on a 12-core CPU + Arc B580, `qwen3:14b`. Transcription was Whisper
+`base` when these were taken; `parakeet:v3`, the default since 2026-09-22,
+measured ~0.10 s per utterance on the same set:
 
 | stage | model | device | per utterance |
 |-------|-------|--------|---------------|
@@ -594,7 +654,10 @@ python -m eval.run_all             # the full run (slow: ~1-2 hours)
 Outside `run_all`: `python -m eval.spk_eval` scores speaker id against RAVDESS
 (`--eer`, `--pairs`, `--label`; `--real me.wav conv.wav` is the harness for a
 real-room recording, which has not been made yet), and `python -m
-eval.slim_ser_ckpt` builds the slimmed SER checkpoint described above.
+eval.slim_ser_ckpt` builds the slimmed SER checkpoint described above. An
+audio-input LLM as a one-shot replacement for the whole pipeline was measured
+and not adopted; the write-up is
+[docs/reports/audio-llm.md](docs/reports/audio-llm.md).
 
 Every stage streams progress as it goes — the SER stage prints a line per clip
 with a running ETA — because the full run takes long enough that a silent
@@ -697,13 +760,13 @@ and means `whisper:<name>`.
 
 | key | family | size | why it is here |
 |---|---|---|---|
-| `whisper:base` *(default)* | faster-whisper | ~75 MB | the long-standing default, 6.0% WER / 0.26 s on the SAPI set |
+| `whisper:base` | faster-whisper | ~75 MB | the previous default, 6.0% WER / 0.26 s on the SAPI set |
 | `whisper:distil-small.en` | faster-whisper | ~170 MB | `small`'s accuracy for less CPU (4.8% / 0.67 s measured) |
 | `whisper:small.en` | faster-whisper | ~250 MB | 4.8% / 0.80 s measured |
 | `whisper:distil-large-v3` | faster-whisper | ~750 MB | best Whisper on noisy speech; **seconds** per utterance on CPU |
 | `whisper:large-v3-turbo` | faster-whisper | ~810 MB | as above, slightly worse on noise |
-| `parakeet:v2` | sherpa-onnx (NVIDIA Parakeet TDT 0.6B, English) | ~640 MB | ~6% WER on the Open ASR leaderboard vs ~10% for Whisper base; cost scales with audio |
-| `parakeet:v3` | sherpa-onnx (Parakeet TDT 0.6B, 25 languages) | ~640 MB | multilingual sibling |
+| `parakeet:v2` | sherpa-onnx (NVIDIA Parakeet TDT 0.6B, English) | ~640 MB | 4.8% WER / 0.10 s on the SAPI set; ~6% on the Open ASR leaderboard vs ~10% for Whisper base; cost scales with audio |
+| `parakeet:v3` *(default)* | sherpa-onnx (Parakeet TDT 0.6B, 25 languages) | ~640 MB | 6.0% WER / 0.10 s on the SAPI set (one numeral-formatting miss more than v2); same speed, multilingual |
 | `moonshine:base` | sherpa-onnx (Useful Sensors Moonshine) | ~270 MB | built for short utterances; the fastest here |
 | `moonshine:tiny` | sherpa-onnx | ~120 MB | smallest |
 | `sensevoice:small` | sherpa-onnx (FunAudioLLM SenseVoice) | ~230 MB | also tags language / emotion / laughter events (logged, not used yet) |
@@ -811,15 +874,15 @@ Two findings from building this suite are baked back into the code:
 See [docs/status/TODO.md](docs/status/TODO.md) for the full write-up of each, including what was tested
 and ruled out. In short:
 
-- **The VAD cannot hear quiet speech.** `SPEECH_RMS` is an absolute threshold, so
-  subdued delivery is never segmented and the app emits nothing for it — on
-  RAVDESS that dropped 5 of 10 sample clips, and they were the *sad* and *neutral*
-  ones. Backwards for a tool meant to make masked emotion legible. The VAD strip
-  in `/remote.html` now diagnoses it; the fix (a noise-floor-relative threshold)
-  is not written.
-- **Whisper `base` is untested in a real room.** The ASR comparison used clean
-  synthetic speech, which cannot see noise robustness. Do not switch models on
-  that evidence alone.
+- **The adaptive VAD is unconfirmed on real hardware.** A fixed `SPEECH_RMS`
+  used to drop subdued speech entirely — 5 of 10 RAVDESS sample clips, the *sad*
+  and *neutral* ones, backwards for a tool meant to make masked emotion legible.
+  The threshold is now noise-floor-relative and segments all 10, but that is a
+  studio-audio result; the pendant's mic in a real room has not been checked, and
+  `MIN_UTTERANCE_MS` was left as it was pending that.
+- **Parakeet v3 is untested in a real room.** It became the default on the SAPI
+  comparison, which cannot see noise robustness; re-run `python -m eval.asr_eval`
+  on real recordings before trusting it over the Whisper keys.
 - **The default SER backend has no measured dimensions.** Arousal and dominance
   are derived from the label distribution, so they grade only when the model is
   torn; valence is left to the LLM. Whether that beats a measured head on real
@@ -938,6 +1001,7 @@ server/
   ser.py          speech emotion recognition: emotion2vec / MERaLiON (CPU)
   speaker.py      speaker id: is this the listener's own voice? CAM++ (CPU)
   clips.py        clips: per-connection retention ring + wav/json save + listing
+  translog.py     transcript log: every utterance's text + audio under logs/transcripts/, for re-scoring ASR on real speech
   interpreter.py  Ollama wrapper + rolling conversation context
   metrics.py      in-memory rolling metrics for the dashboard (no DB)
   dashboard.py    token-gated /api/* : stats, model select/evict, clips, speaker enrol/forget
@@ -950,6 +1014,7 @@ models/                 slimmed SER checkpoint + speaker profile (gitignored)
 eval/results/           committed eval output (the evidence behind config)
 eval/run_all.py         run every stage, one CSV each
 eval/pipeline_eval.py   full workflow over RAVDESS (the matrix runner)
+eval/confidence_eval.py does the read's confidence track correctness? AUROC per signal, ECE, Platt fit -> CONFIDENCE_* values
 eval/pipeline_child.py    its CPU half: Segmenter -> whisper + SER
 eval/pipeline_wire.py     the same, over the real websocket (spot check)
 eval/ser_eval.py        SER accuracy vs RAVDESS (real emotional speech)
@@ -981,6 +1046,8 @@ website/          the project site (Vite + three.js pendant render)
 | `/api/stats` | everything the dashboard polls | token |
 | `/api/models` · `POST /api/model` · `POST /api/evict` | model control; only already-pulled names, one change per `MODEL_SWITCH_COOLDOWN_S` (429 otherwise) | token |
 | `/api/asr` · `POST /api/asr` | transcription model: catalogue + state, and switch (catalogue keys only; returns at once, poll `GET` for download/load progress; 409 while one is running, 429 inside the cooldown) | token |
+| `GET/POST /api/tuning` | the "Emotion weights" card: voice/interpreter blend, weak-voice cutoff, per-signal confidence penalties and display cutoffs, sentence-split sizes. Runtime only, only listed knobs, each clamped; `{"reset":true}` restores defaults | token |
+| `GET/POST /api/prompt` | the "Interpreter prompt" card: view, edit and save the interpreter's system prompt. **Persisted** to `PROMPT_OVERRIDE_PATH` (`models/interpreter_prompt.json`, last 10 versions kept); `{"reset":true}` returns to the built-in `SYSTEM_PROMPT`. Evals never load it | token |
 | `/api/clips` · `/api/clips/{id}/audio` · `DELETE /api/clips/{id}` | list saved clips, fetch one's WAV, delete one | token |
 | `/api/speaker` · `POST /api/enroll` · `DELETE /api/speaker` | speaker-id state, enrol from an uploaded WAV/PCM (segmented with the real VAD, embeddings only stored), forget the profile | token |
 

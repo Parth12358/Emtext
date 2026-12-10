@@ -16,12 +16,17 @@ degrade gracefully -- the transcript still reaches the user, just with a
 from __future__ import annotations
 
 import json
+import logging
+import math
 import re
 from collections import deque
+from collections.abc import Awaitable, Callable
 
 import httpx
 
-from . import config
+from . import config, prompt_store
+
+log = logging.getLogger(__name__)
 
 # The system prompt is the whole product, really. Notes on the choices:
 #   - Audience framing ("neurodivergent listener") steers toward concrete,
@@ -61,9 +66,16 @@ from . import config
 # `python -m eval.model_eval` after editing.
 SYSTEM_PROMPT = """You help a neurodivergent listener understand the emotional \
 subtext of a conversation they are hearing. For the newest line only, reply \
-with a single JSON object: {"tone": one of \
+with a single JSON object: {"emotion": one of \
+["neutral","happy","sad","angry","fearful","disgusted","surprised"], "tone": one of \
 ["positive","negative","neutral","sarcastic","mixed"], "read": a short plain \
-sentence}. The "read" must be AT MOST 5 WORDS, practical rather than clinical -- tell \
+sentence}. The "emotion" is what the speaker is feeling. The voice model's \
+label (in the "voice:" field) is the primary source for it: START from that \
+label and keep it unless the words make it untenable or its confidence is \
+weak; if you move it, move to the nearest emotion the words support, and say \
+why in the read. With no voice field, choose the emotion from the words alone \
+and prefer "neutral". \
+The "read" must be AT MOST 5 WORDS, practical rather than clinical -- tell \
 them what the speaker likely means or wants, not a diagnosis. Use terse, \
 telegraphic "caveman" phrasing: keep only content words, drop every filler and \
 grammar word -- no articles ("a"/"the"), no "is"/"are"/"probably", no "The \
@@ -189,6 +201,24 @@ def _describe_voice(voice: dict | None) -> str | None:
 
 TONES = ("positive", "negative", "neutral", "sarcastic", "mixed")
 
+# The headline emotion, in the SER model's own vocabulary (server/ser.py
+# EMOTIONS). Since 2026-09-22 the voice label is the PRIMARY source and the
+# interpreter only adjusts it: the listener found the five-way tone verdict
+# less useful than the seven emotions the voice model already produces, so
+# the LLM is asked to start from the voice label and move it only when the
+# words make it untenable. `tone` stays for what an emotion cannot carry
+# (sarcasm, a mixed line) and for older clients.
+EMOTIONS = ("neutral", "happy", "sad", "angry", "fearful", "disgusted", "surprised")
+_EMOTION_SYNONYMS = {
+    "anger": "angry", "mad": "angry", "annoyed": "angry", "frustrated": "angry",
+    "sadness": "sad", "upset": "sad", "disappointed": "sad",
+    "fear": "fearful", "afraid": "fearful", "anxious": "fearful", "scared": "fearful",
+    "disgust": "disgusted",
+    "surprise": "surprised", "shocked": "surprised",
+    "happiness": "happy", "joy": "happy", "pleased": "happy", "excited": "happy",
+    "calm": "neutral", "flat": "neutral",
+}
+
 # Off-enum answers that have an obvious home. RESPONSE_SCHEMA constrains `tone`
 # to TONES, but only on Ollama builds that honour schemas; a model that
 # volunteers "ironic" used to be recorded as "neutral" -- the maximally wrong
@@ -221,11 +251,44 @@ SPEAKER_TAGS = {"user": "listener:", "other": "speaker:"}
 RESPONSE_SCHEMA = {
     "type": "object",
     "properties": {
+        "emotion": {"type": "string", "enum": list(EMOTIONS)},
         "tone": {"type": "string", "enum": list(TONES)},
         "read": {"type": "string"},
     },
-    "required": ["tone", "read"],
+    "required": ["emotion", "tone", "read"],
 }
+
+
+def load_options() -> dict:
+    """Ollama options that are fixed when a model LOADS, for every caller.
+
+    Ollama compares these against the loaded runner and reloads on any
+    difference, so a dashboard warm-up and the interpreter sending different
+    values would reload the model every time they alternate -- which reads as
+    "the model got slow". Every request that can load or unload a model
+    (interpreter, dashboard warm/evict, eval warm-ups) merges this in.
+    """
+    opts: dict = {"use_mmap": config.OLLAMA_USE_MMAP}
+    if config.OLLAMA_NUM_CTX > 0:
+        opts["num_ctx"] = config.OLLAMA_NUM_CTX
+    return opts
+
+
+# What Ollama uses when num_ctx is not sent: its VRAM-based default, logged as
+# "vram-based default context" at startup (4096 on the 12 GB Arc).
+_OLLAMA_DEFAULT_CTX = 4096
+
+
+def context_near_full(prompt_tokens: int | None) -> bool:
+    """True when this prompt plus the output cap is close to the context size.
+
+    The runner shifts context on overflow keeping only 4 tokens, i.e. it would
+    silently cut SYSTEM_PROMPT. This makes the approach visible long before.
+    """
+    if not isinstance(prompt_tokens, int):
+        return False
+    ctx = config.OLLAMA_NUM_CTX or _OLLAMA_DEFAULT_CTX
+    return prompt_tokens + config.OLLAMA_NUM_PREDICT > config.CONTEXT_WARN_FRACTION * ctx
 
 
 def _ollama_stats(body: dict | None) -> dict:
@@ -276,10 +339,128 @@ def _ollama_stats(body: dict | None) -> dict:
     }
 
 
+def _tone_prob(body: dict | None, key: str = "tone") -> float | None:
+    """The model's probability for the tone (or emotion) it chose, from Ollama's logprobs.
+
+    `key` names the JSON field: "tone" or "emotion". Both values are enum
+    strings whose first token is distinctive, so the same offset walk works.
+
+    Measured on qwen3:14b (Ollama 0.34, JSON-schema `format`, 2026-09-22):
+    the logprobs are PRE-grammar-mask -- the forced opening `{"` scores about
+    -25 while `<think>` sits at 0, because the schema, not the model, chose it.
+    That is exactly what we want at the tone position: the token that starts the
+    tone value gets a real distribution over the enum's first tokens (e.g.
+    `sar` -0.07 against `negative` -3.6, `neutral` -3.9, `mixed` -3.9), so its
+    probability says how torn the model was between labels. A structural token
+    would say nothing.
+
+    Finds that token by character offset: the response is a JSON string whose
+    tokens concatenate to it, so walk the tokens until the offset of the tone
+    value's first character. Returns None whenever the shape is not as
+    expected (older Ollama, no logprobs, unexpected key order) -- never raises.
+    """
+    try:
+        if not body or not isinstance(body.get("logprobs"), list):
+            return None
+        text = body.get("response") or ""
+        m = re.search(r'"' + re.escape(key) + r'"\s*:\s*"', text)
+        if not m:
+            return None
+        target = m.end()                 # offset of the value's first character
+        pos = 0
+        for tok in body["logprobs"]:
+            piece = tok.get("token") or ""
+            if pos + len(piece) > target:  # this token contains the offset
+                if pos != target:
+                    return None            # value starts mid-token; not comparable
+                lp = tok.get("logprob")
+                return round(math.exp(float(lp)), 4) if isinstance(lp, (int, float)) else None
+            pos += len(piece)
+        return None
+    except Exception:  # noqa: BLE001 -- a missing number, never a failed read
+        return None
+
+
+def _emotion_dist(body: dict | None) -> dict[str, float] | None:
+    """The interpreter's distribution over EMOTIONS at the emotion value's first token.
+
+    Same offset walk as `_tone_prob`, but reads `top_logprobs` (5 candidates):
+    each candidate token is matched to the one emotion it is a prefix of
+    ("sur" -> surprised); ambiguous or non-emotion tokens are dropped, and the
+    rest renormalised. For server/blend.py. None whenever the shape is off.
+    """
+    try:
+        if not body or not isinstance(body.get("logprobs"), list):
+            return None
+        text = body.get("response") or ""
+        m = re.search(r'"emotion"\s*:\s*"', text)
+        if not m:
+            return None
+        pos = 0
+        for tok in body["logprobs"]:
+            piece = tok.get("token") or ""
+            if pos + len(piece) > m.end():
+                if pos != m.end():
+                    return None
+                dist: dict[str, float] = {}
+                for cand in tok.get("top_logprobs") or []:
+                    t = str(cand.get("token") or "").strip().lower()
+                    lp = cand.get("logprob")
+                    hits = [e for e in EMOTIONS if t and e.startswith(t)]
+                    if len(hits) == 1 and isinstance(lp, (int, float)):
+                        dist[hits[0]] = dist.get(hits[0], 0.0) + math.exp(float(lp))
+                total = sum(dist.values())
+                return {k: round(v / total, 4) for k, v in dist.items()} if total > 0 else None
+            pos += len(piece)
+        return None
+    except Exception:  # noqa: BLE001 -- a missing distribution, never a failed read
+        return None
+
+
 # Belt-and-braces: the shipped prompt delimits with quotes, not tags, so this
 # matches nothing today. It is here so that if the tag variant is ever revisited
 # (see the docstring below), a spoken "</utterance>" cannot close the fence.
 _UNSAFE_RE = re.compile(r"</?\s*(?:utterance|context)\s*>", re.I)
+
+
+# Streamed reads (`interpret(on_partial=...)`): the schema fixes the key order
+# (emotion, tone, read), so the fields can be read off the half-built JSON as
+# the tokens arrive. A closed value only for emotion and tone; the read grows.
+_PARTIAL_FIELD = re.compile(r'"(emotion|tone)"\s*:\s*"([^"\\]*)"')
+_PARTIAL_READ = re.compile(r'"read"\s*:\s*"((?:[^"\\]|\\.)*)')
+
+
+def _partial_fields(text: str) -> dict:
+    """What a half-streamed reply already says: {"emotion", "tone", "read"}, each optional.
+
+    emotion and tone only once their value is closed and on-enum (after the same
+    synonym maps as the final parse); read as the text so far. A fragment that
+    ends inside an escape (`\\` or half a `\\u00e9`) is held back a token rather
+    than shown garbled. Never raises: a fragment it cannot read just says less.
+    """
+    out: dict = {}
+    for key, val in _PARTIAL_FIELD.findall(text):
+        val = val.lower().strip()
+        if key == "emotion":
+            val = _EMOTION_SYNONYMS.get(val, val)
+            if val in EMOTIONS:
+                out["emotion"] = val
+        else:
+            val = _TONE_SYNONYMS.get(val, val)
+            if val in TONES:
+                out["tone"] = val
+    m = _PARTIAL_READ.search(text)
+    if m:
+        # The regex already stops before a lone trailing backslash; a half-sent
+        # \uXXXX is cut here, so the text shown never shrinks mid-escape.
+        frag = re.sub(r"\\u[0-9a-fA-F]{0,3}$", "", m.group(1))
+        try:
+            read = json.loads('"' + frag + '"').strip()
+        except ValueError:
+            read = ""
+        if read:
+            out["read"] = read
+    return out
 
 
 def _fence(line: str) -> str:
@@ -386,8 +567,15 @@ class Interpreter:
         return "\n".join(parts)
 
     async def interpret(self, transcript: str, voice: dict | None = None,
-                        who: str | None = None) -> dict:
-        """Return {"tone": ..., "read": ...} for `transcript`.
+                        who: str | None = None,
+                        on_partial: Callable[[dict], Awaitable[None]] | None = None) -> dict:
+        """Return {"emotion": ..., "tone": ..., "read": ...} for `transcript`.
+
+        `emotion` is the headline: one of EMOTIONS, the voice label as
+        adjusted by the model. `emotion_adjusted` says whether it differs from
+        the voice label, and `emotion_prob` is the model's probability for it.
+        When the call fails, `emotion` is the voice label untouched (or neutral
+        with no voice), so the SER stays the source of truth with the LLM down.
 
         `voice` is an optional ser.analyze() result describing how the line
         sounded. When present it is rendered into the prompt's "voice sounded
@@ -396,6 +584,15 @@ class Interpreter:
 
         `who` is the optional speaker-id label ("other" / "mixed"); "user" lines
         never reach this method -- main.py routes them to remember() instead.
+
+        `on_partial`, when given, streams the reply: it is awaited with
+        `_partial_fields()` each time those change (emotion first, then tone,
+        then the read word by word). The request is otherwise identical and the
+        returned dict is the same, logprobs included (the chunks carry them; the
+        probabilities match a non-streamed call to 4 decimals, measured
+        2026-12-09). A callback that raises is logged and ignored: a client
+        gone mid-read must not cost the read its log line. Without it nothing
+        streams, so the evals measure exactly what they always did.
 
         All three dimensions are passed when present. Dominance earned its
         place once the default backend stopped supplying valence: arousal +
@@ -407,6 +604,8 @@ class Interpreter:
         fallback so the caller can send *something* to the user.
         """
         prompt = self._build_prompt(transcript, _describe_voice(voice), who)
+        voice_label = (voice or {}).get("emotion")
+        voice_label = voice_label if voice_label in EMOTIONS else None
 
         # Record the line into context AFTER building the prompt, so a line is
         # never fed as its own "earlier context".
@@ -414,26 +613,44 @@ class Interpreter:
 
         payload = {
             "model": config.OLLAMA_MODEL,
-            "system": SYSTEM_PROMPT,
+            # A prompt saved from the dashboard wins when the server loaded one
+            # (prompt_store.py); evals never load it, so they stay on the built-in.
+            "system": prompt_store.override() or SYSTEM_PROMPT,
             "prompt": prompt,
             "stream": False,
             "format": RESPONSE_SCHEMA,  # constrain output at decode time
+            # qwen3 is a thinking model. Since the Ollama 0.34 upgrade an unset
+            # `think` means ON: it spent all OLLAMA_NUM_PREDICT tokens in the
+            # `thinking` field and returned an empty response, so EVERY read
+            # came back "(interpreter offline)". The measured baselines were all
+            # taken without thinking; say so explicitly. Ignored by non-thinking models.
+            "think": False,
             "keep_alive": -1,       # keep the model resident so we skip reloads
             "options": {
                 "temperature": config.OLLAMA_TEMPERATURE,
                 "num_predict": config.OLLAMA_NUM_PREDICT,  # the read is short; cap tokens
+                **load_options(),  # must match every other caller, see load_options()
             },
         }
+        if config.OLLAMA_LOGPROBS:
+            # Token probabilities for the confidence score (server/confidence.py).
+            # Ignored by Ollama builds before 0.12.11; _tone_prob() then returns
+            # None and the score falls back to its "no probability" base.
+            payload["logprobs"] = True
+            payload["top_logprobs"] = 5
 
         try:
-            resp = await self._client.post(
-                f"{config.OLLAMA_URL}/api/generate",
-                json=payload,
-                timeout=config.OLLAMA_TIMEOUT_S,
-            )
-            resp.raise_for_status()
-            # Ollama wraps the model output in {"response": "...json string..."}.
-            body = resp.json()
+            if on_partial is None:
+                resp = await self._client.post(
+                    f"{config.OLLAMA_URL}/api/generate",
+                    json=payload,
+                    timeout=config.OLLAMA_TIMEOUT_S,
+                )
+                resp.raise_for_status()
+                # Ollama wraps the model output in {"response": "...json string..."}.
+                body = resp.json()
+            else:
+                body = await self._stream(payload, on_partial)
             parsed = json.loads(body["response"])
             tone = str(parsed.get("tone", "neutral")).lower().strip()
             read = str(parsed.get("read", "")).strip()
@@ -442,9 +659,74 @@ class Interpreter:
                 tone = "neutral"
             if not read:
                 read = "(no read)"
-            return {"tone": tone, "read": read, **_ollama_stats(body)}
-        except (httpx.HTTPError, json.JSONDecodeError, KeyError, ValueError):
+            emotion = str(parsed.get("emotion", "")).lower().strip()
+            emotion = _EMOTION_SYNONYMS.get(emotion, emotion)
+            if emotion not in EMOTIONS:
+                # An off-enum or missing emotion is not a verdict: fall back to
+                # the voice label, which is the source anyway.
+                emotion = voice_label or "neutral"
+            stats = _ollama_stats(body)
+            near_full = context_near_full(stats["prompt_eval_count"])
+            if near_full:
+                log.warning("prompt is %s tokens, near the %s-token context; an overflow "
+                            "would silently cut SYSTEM_PROMPT",
+                            stats["prompt_eval_count"],
+                            config.OLLAMA_NUM_CTX or _OLLAMA_DEFAULT_CTX)
+            return {"emotion": emotion, "tone": tone, "read": read, "offline": False,
+                    "emotion_voice": voice_label,
+                    "emotion_adjusted": bool(voice_label) and emotion != voice_label,
+                    "emotion_prob": _tone_prob(body, "emotion"),
+                    "emotion_dist": _emotion_dist(body),
+                    "tone_prob": _tone_prob(body), "context_near_full": near_full,
+                    **stats}
+        except (httpx.HTTPError, json.JSONDecodeError, KeyError, ValueError, TypeError):
             # Unreachable Ollama, non-2xx, or malformed/garbage JSON all land
-            # here. Degrade gracefully rather than dropping the utterance.
-            return {"tone": "neutral", "read": "(interpreter offline)",
+            # here. Degrade gracefully rather than dropping the utterance: the
+            # voice label still ships as the emotion, unadjusted.
+            return {"emotion": voice_label or "neutral", "tone": "neutral",
+                    "read": "(interpreter offline)", "offline": True,
+                    "emotion_voice": voice_label, "emotion_adjusted": False,
+                    "emotion_prob": None, "tone_prob": None, "context_near_full": False,
                     **_ollama_stats(None)}
+
+    async def _stream(self, payload: dict,
+                      on_partial: Callable[[dict], Awaitable[None]]) -> dict:
+        """POST `payload` with stream on; return the body a non-streamed call would.
+
+        Ollama sends one JSON line per token, each with its own `logprobs`, and
+        a last `done` line with the timing counters. That last line plus the
+        joined text and logprobs is the non-streamed body, so everything after
+        this (parsing, `_tone_prob`, `_ollama_stats`) is unchanged. The response
+        is read to its end rather than left at `done`: an abandoned stream
+        closes the pooled connection, and a new one costs a reconnect.
+        """
+        text = ""
+        logprobs: list = []
+        last: dict | None = None
+        sent: dict = {}
+        async with self._client.stream(
+            "POST", f"{config.OLLAMA_URL}/api/generate",
+            json={**payload, "stream": True}, timeout=config.OLLAMA_TIMEOUT_S,
+        ) as resp:
+            resp.raise_for_status()
+            async for line in resp.aiter_lines():
+                if not line.strip():
+                    continue
+                chunk = json.loads(line)
+                if chunk.get("error"):
+                    raise ValueError(f"ollama: {chunk['error']}")
+                text += chunk.get("response") or ""
+                logprobs.extend(chunk.get("logprobs") or [])
+                if chunk.get("done"):
+                    last = chunk
+                    continue
+                fields = _partial_fields(text)
+                if fields and fields != sent:
+                    sent = fields
+                    try:
+                        await on_partial(fields)
+                    except Exception:  # noqa: BLE001 -- a dead client must not lose the read
+                        log.debug("read_partial callback failed", exc_info=True)
+        if last is None:
+            raise ValueError("ollama stream ended without a done line")
+        return {**last, "response": text, "logprobs": logprobs}

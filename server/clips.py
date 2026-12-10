@@ -30,6 +30,7 @@ import json
 import logging
 import re
 import secrets
+import threading
 import time
 import wave
 from collections import OrderedDict
@@ -46,6 +47,11 @@ log = logging.getLogger(__name__)
 # against path traversal through `GET /api/clips/{id}/audio`. Validate the
 # string before touching the filesystem -- never the other way round.
 _CLIP_ID = re.compile(r"^\d{8}T\d{6}_\d+_[0-9a-f]{4}$")
+
+# Saves run in the executor and can overlap. Serialise them so the cap check and
+# the two file writes are one transaction; otherwise two saves can both see room
+# and push the store over CLIPS_MAX_FILES.
+_save_lock = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
@@ -76,6 +82,7 @@ class Recent:
             "pcm": pcm,
             "transcript": None,
             "tone": None,
+            "emotion": None,
             "read": None,
             "voice": None,
             "speaker": None,
@@ -123,15 +130,37 @@ class Recent:
 # Persistence
 # ---------------------------------------------------------------------------
 
+_ROOT = Path(__file__).resolve().parent.parent
+
+
 def _clips_dir() -> Path:
-    return Path(config.CLIPS_DIR)
+    """Clip directory, resolved against the project root like logs/ and models/.
+
+    The default is relative ("clips"); resolving against the cwd meant a server
+    started from anywhere else wrote clips somewhere different from the
+    transcript log, prompt store and model directories.
+    """
+    p = Path(config.CLIPS_DIR)
+    return p if p.is_absolute() else _ROOT / p
+
+
+def directory() -> Path:
+    """The resolved clip directory, for the dashboard's display."""
+    return _clips_dir()
 
 
 def _count_clips() -> int:
+    """Distinct valid clip ids on disk, by wav OR sidecar.
+
+    Counting `.json` alone missed an orphan WAV left when the sidecar write
+    failed (disk full, crash) and let it bypass CLIPS_MAX_FILES. A stem seen in
+    either file type counts once, so a complete clip is not double-counted.
+    """
     d = _clips_dir()
     if not d.is_dir():
         return 0
-    return sum(1 for p in d.glob("*.json") if _CLIP_ID.match(p.stem))
+    return len({p.stem for ext in ("*.wav", "*.json") for p in d.glob(ext)
+                if _CLIP_ID.match(p.stem)})
 
 
 def _speaker_meta(who: Any) -> dict[str, Any] | None:
@@ -176,6 +205,12 @@ def save(entries: list[dict[str, Any]]) -> tuple[str | None, str | None]:
     if not parts:
         return None, "no audio"
 
+    with _save_lock:
+        return _save_entries(parts)
+
+
+def _save_entries(parts: list[dict[str, Any]]) -> tuple[str | None, str | None]:
+    """The actual write. Caller holds `_save_lock`; never raises."""
     try:
         d = _clips_dir()
         d.mkdir(parents=True, exist_ok=True)
@@ -204,14 +239,20 @@ def save(entries: list[dict[str, Any]]) -> tuple[str | None, str | None]:
             "duration_s": round(len(e["pcm"]) / 2 / config.SAMPLE_RATE, 3),
             "transcript": e.get("transcript"),
             "tone": e.get("tone"),
+            "emotion": e.get("emotion"),
             "read": e.get("read"),
             "voice": e.get("voice"),
             # Speaker-id result (user / other / mixed) if it was known. A saved
             # "user" clip is the listener's own voice, which is worth seeing
             # when reviewing -- and before deciding to keep it.
             "speaker": _speaker_meta(e.get("speaker")),
+            # How sure the read was (server/confidence.py), so a reviewed clip
+            # shows whether the app was guessing at the time.
+            "confidence": e.get("confidence"),
         } for e in parts]
         tones = [u["tone"] for u in utterances if u["tone"]]
+        emotions = [u["emotion"]["label"] for u in utterances
+                    if isinstance(u.get("emotion"), dict) and u["emotion"].get("label")]
         meta = {
             "id": clip_id,
             # `uid` stays as the first id so older sidecars and the dashboard
@@ -227,13 +268,15 @@ def save(entries: list[dict[str, Any]]) -> tuple[str | None, str | None]:
             "transcript": " ".join(u["transcript"] for u in utterances if u["transcript"]) or None,
             "read": " / ".join(u["read"] for u in utterances if u["read"]) or None,
             "tone": tones[-1] if tones else None,      # the most recent read's tone
+            "emotion": emotions[-1] if emotions else None,  # ... and its headline emotion
             "voice": last.get("voice"),
             "speaker": _bundle_speaker(
                 [u["speaker"]["label"] for u in utterances if u["speaker"]]),
             "utterances": utterances,
         }
         # Sidecar last, so a crash mid-write leaves an orphan wav (ignored by
-        # the listing) rather than a listed clip with no audio.
+        # the listing, but still counted by _count_clips) rather than a listed
+        # clip with no audio.
         json_path.write_text(json.dumps(meta, indent=1), encoding="utf-8")
         log.info("clip saved: %s (%.1fs, %r)", clip_id, meta["duration_s"],
                  (meta["transcript"] or "")[:60])

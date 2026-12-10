@@ -235,7 +235,12 @@ ASR_THREADS: int = _env_int("ASR_THREADS", 4)
 ASR_DOWNLOAD_TIMEOUT_S: float = _env_float("ASR_DOWNLOAD_TIMEOUT_S", 900.0)
 
 # --- Interpreter (Ollama) ---------------------------------------------------
-OLLAMA_URL: str = _env_str("OLLAMA_URL", "http://localhost:11434")
+# 127.0.0.1, not localhost: Ollama listens on IPv4 only, and on Windows localhost
+# tries ::1 first. Every NEW connection then paid ~0.26 s from the server's async
+# client (2 s from a blocking one) before falling back, and the pooled connection
+# expires after 5 s idle, so the first read after any pause paid it. 127.0.0.1
+# connects in ~2 ms (measured 2026-12-09). Same reason as ~/.cloudflared/config.yml.
+OLLAMA_URL: str = _env_str("OLLAMA_URL", "http://127.0.0.1:11434")
 # qwen3:14b, chosen on the RAVDESS pipeline eval (280 clips per model), where the
 # spoken text is always neutral so every bit of signal is in the voice field:
 #   qwen3:14b   81% tone accuracy, 48% voice sensitivity, 0.89s
